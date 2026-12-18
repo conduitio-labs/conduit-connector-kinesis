@@ -30,7 +30,7 @@ import (
 // not useful on its own, it removes false positives from goleak in the
 // acceptance tests.
 func NewClient(ctx context.Context, httpClient *http.Client, cfg Config) (*kinesis.Client, error) {
-	var cfgOptions []func(*config.LoadOptions) error
+	cfgOptions := make([]func(*config.LoadOptions) error, 0, 3)
 	cfgOptions = append(cfgOptions, config.WithRegion(cfg.AWSRegion))
 	cfgOptions = append(cfgOptions, config.WithCredentialsProvider(
 		credentials.NewStaticCredentialsProvider(
