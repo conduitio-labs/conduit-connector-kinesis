@@ -26,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 	"github.com/conduitio-labs/conduit-connector-kinesis/common"
+	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/oklog/ulid/v2"
@@ -68,6 +69,19 @@ type kinesisPosition struct {
 
 func New() sdk.Source {
 	return sdk.SourceWithMiddleware(&Source{
+		// The connector reads one record at a time, and its Teardown cannot stop
+		// the SDK's read-ahead (it calls Read after Teardown). Batching is off
+		// by default (sdk.batch.size 0, sdk.batch.delay 0); a pipeline can turn
+		// it on with the sdk.batch.* settings. The spec in connector.yaml says
+		// the same: make generate reads these defaults.
+		config: Config{
+			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
+				SourceWithBatch: sdk.SourceWithBatch{
+					BatchSize:  lang.Ptr(0),
+					BatchDelay: lang.Ptr(time.Duration(0)),
+				},
+			},
+		},
 		httpClient: &http.Client{
 			Transport: &http.Transport{},
 		},
