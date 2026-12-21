@@ -20,13 +20,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 	"github.com/conduitio-labs/conduit-connector-kinesis/common"
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -59,43 +62,59 @@ type Source struct {
 
 	tomb        *tomb.Tomb
 	streamMap   cmap.ConcurrentMap[string, *kinesis.SubscribeToShardEventStream]
-	buffer      chan opencdc.Record
+	buffer      chan bufferItem
 	consumerARN *string
+
+	// mu guards shardClients, started and drained, which listeners change
+	// while they start the child shards of a drained shard.
+	mu sync.Mutex
 
 	// shardClients holds one Kinesis client per shard, for SubscribeToShard
 	// and its event stream. The AWS SDK's event stream decoder keeps a
 	// buffer in the client, so event streams of one client that are read
 	// concurrently race on it (seen with -race, and it can mix up record
-	// bytes). It is written by Open before the listeners start and only read
-	// afterwards.
+	// bytes).
 	shardClients map[string]*kinesis.Client
+	// launched is true once a listener was started; tomb.Wait would deadlock
+	// before that.
+	launched bool
+	// started is the set of shards that have a listener.
+	started map[string]bool
+	// drained is the set of closed shards whose records were all read.
+	drained map[string]bool
 
-	// startingPosition is where each shard subscription starts when no record
-	// has been received from that shard yet.
-	startingPosition types.StartingPosition
+	// firstRun is true when Conduit called LifecycleOnCreated on this
+	// instance: the connector had never been started before (Conduit calls it
+	// only while the connector has no last active config, which it persists
+	// before Open). Written by LifecycleOnCreated before Open.
+	firstRun bool
 
-	// subscribedAt is when Open started to subscribe. It anchors a renewed
-	// subscription of a shard that has not delivered anything yet, when the
-	// source started from LATEST.
-	subscribedAt time.Time
+	// state is what Open resumed from. It is written by Open before the
+	// listeners start and only read afterwards.
+	state resumeState
+
+	// trk builds the position of every record. Only Read uses it.
+	trk *tracker
 
 	// resubscribeInterval is how long a shard subscription lives before it is
 	// renewed. Kinesis ends a subscription after 5 minutes.
 	resubscribeInterval time.Duration
 }
 
+// bufferItem is what listeners hand to Read: a record, or the news that a shard
+// is drained. They share one channel, so Read sees them in the order the
+// listeners produced them.
+type bufferItem struct {
+	rec     opencdc.Record
+	shardID string
+	// seq is the sequence number of rec.
+	seq string
+	// done marks shardID as drained; rec is unset.
+	done bool
+}
+
 func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
-}
-
-type Shard struct {
-	ShardID     *string
-	EventStream *kinesis.SubscribeToShardEventStream
-}
-
-type kinesisPosition struct {
-	SequenceNumber string `json:"sequenceNumber"`
-	ShardID        string `json:"shardId"`
 }
 
 func New() sdk.Source {
@@ -127,10 +146,26 @@ func newSource() *Source {
 		// a tomb goroutine was started up, but in this narrow case it is simpler to initialize
 		// tomb to nil, start it up on Open(), and check whether tomb is nil or not in Teardown()
 		// to prevent the deadlock.
-		tomb:      nil,
-		buffer:    make(chan opencdc.Record, 100),
-		streamMap: cmap.New[*kinesis.SubscribeToShardEventStream](),
+		tomb:         nil,
+		buffer:       make(chan bufferItem, 100),
+		streamMap:    cmap.New[*kinesis.SubscribeToShardEventStream](),
+		shardClients: map[string]*kinesis.Client{},
+		started:      map[string]bool{},
+		drained:      map[string]bool{},
 	}
+}
+
+// LifecycleOnCreated records that this is the first run of the connector.
+//
+// Conduit calls it after Configure and before Open, only when the connector
+// has no last active config (pkg/connector/source.go, Open: triggerLifecycleEvent
+// is called with LastActiveConfig.Settings, nil for a new connector) and
+// persists that config as soon as the hook returns. Open then knows, with no
+// saved position, whether nothing has run yet (start at the tip is safe) or
+// the pipeline has run without acknowledging a record (it is not).
+func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
+	s.firstRun = true
+	return nil
 }
 
 func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
@@ -148,6 +183,12 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
 		return fmt.Errorf("failed to test connection to stream: %w", err)
 	}
 	sdk.Logger(ctx).Info().Str("streamName", s.config.StreamName).Msg("stream valid")
+
+	// Resolve the position before anything is created in AWS: a position that
+	// cannot be used must stop Open without side effects.
+	if err := s.resolveOpenPosition(ctx, pos); err != nil {
+		return err
+	}
 
 	consumerResponse, err := s.client.RegisterStreamConsumer(ctx, &kinesis.RegisterStreamConsumerInput{
 		StreamARN:    streamOutput.StreamDescription.StreamARN,
@@ -168,14 +209,10 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
 		return fmt.Errorf("error waiting for consumer: %w", err)
 	}
 
-	err = s.subscribeShards(ctx, pos)
+	err = s.subscribeShards(ctx)
 	if err != nil {
 		return err
 	}
-
-	// listenEvents will use tomb.Go, so we initialize it here
-	s.tomb = &tomb.Tomb{}
-	s.listenEvents(ctx)
 
 	sdk.Logger(ctx).Info().Msg("source ready to be read from")
 
@@ -211,12 +248,44 @@ func (s *Source) waitForConsumer(ctx context.Context, consumer *types.Consumer) 
 	return fmt.Errorf("consumer wait timed out")
 }
 
-func (s *Source) Read(ctx context.Context) (rec opencdc.Record, err error) {
-	select {
-	case <-ctx.Done():
-		return rec, fmt.Errorf("source read timed out: %w", ctx.Err())
-	case rec := <-s.buffer:
-		return rec, nil
+// Read returns the next record. It is the only place that builds positions:
+// the position of a record is the per-shard progress after that record in the
+// order Read returns records (see the position format in position.go).
+//
+// Invariant 2: a record's position never moves a shard back, and it includes
+// only records that Read already returned, so resuming from it re-reads
+// everything that was not yet returned.
+func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
+	// dying is nil (blocks forever) until the listeners run.
+	var dying <-chan struct{}
+	if s.tomb != nil {
+		dying = s.tomb.Dying()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return opencdc.Record{}, fmt.Errorf("source read timed out: %w", ctx.Err())
+		case <-dying:
+			// A listener that failed must not leave the pipeline waiting
+			// for records that will never come. A plain Teardown kills the
+			// tomb without an error.
+			if err := s.tomb.Err(); err != nil && !errors.Is(err, tomb.ErrStillAlive) {
+				return opencdc.Record{}, fmt.Errorf("shard listener failed: %w", err)
+			}
+			dying = nil
+		case item := <-s.buffer:
+			if item.done {
+				s.trk.markDone(item.shardID)
+				continue
+			}
+			if err := s.trk.advance(item.shardID, item.seq); err != nil {
+				return opencdc.Record{}, err
+			}
+			rec := item.rec
+			rec.Position = s.trk.encode()
+			return rec, nil
+		}
 	}
 }
 
@@ -230,9 +299,14 @@ func (s *Source) Teardown(ctx context.Context) error {
 
 	// Stop the listeners first, so that a failure further down cannot leave
 	// them running.
+	s.mu.Lock()
+	launched := s.launched
+	s.mu.Unlock()
 	if s.tomb != nil {
-		// tomb was setup, there are goroutines ready to be killed
 		s.tomb.Kill(nil)
+	}
+	if s.tomb != nil && launched {
+		// goroutines were started, wait for them (Wait deadlocks otherwise)
 		if err := s.tomb.Wait(); err != nil {
 			errs = append(errs, fmt.Errorf("error while waiting listener goroutines to cleanup: %w", err))
 		} else {
@@ -296,61 +370,123 @@ func (s *Source) deregisterConsumer(ctx context.Context) error {
 	}
 }
 
-func toRecords(kinRecords []types.Record, streamName, shardID string) []opencdc.Record {
-	sdkRecs := make([]opencdc.Record, 0, len(kinRecords))
+// toItems converts Kinesis records of one shard. The record key is the shard
+// and sequence number of the record (what 0.2.x used as its position too); the
+// position is added by Read.
+func toItems(kinRecords []types.Record, streamName, shardID string) []bufferItem {
+	items := make([]bufferItem, 0, len(kinRecords))
 
 	for _, rec := range kinRecords {
-		kinPos := kinesisPosition{
+		key, err := json.Marshal(legacyPosition{
 			SequenceNumber: *rec.SequenceNumber,
 			ShardID:        shardID,
-		}
-
-		kinPosBytes, err := json.Marshal(kinPos)
+		})
 		if err != nil {
 			// should never happen
-			panic("failed to marshal position")
+			panic("failed to marshal record key")
 		}
 
 		sdkRec := sdk.Util.Source.NewRecordCreate(
-			opencdc.Position(kinPosBytes),
+			nil, // set by Read
 			opencdc.Metadata{
 				"shardId":        "kinesis-" + shardID,
 				"sequenceNumber": "kinesis-" + *rec.SequenceNumber,
 			},
-			opencdc.RawData(kinPosBytes),
+			opencdc.RawData(key),
 			opencdc.RawData(rec.Data),
 		)
 		sdkRec.Metadata.SetCollection(streamName)
 
-		sdkRecs = append(sdkRecs, sdkRec)
+		items = append(items, bufferItem{rec: sdkRec, shardID: shardID, seq: *rec.SequenceNumber})
 	}
 
-	return sdkRecs
+	return items
 }
 
-func (s *Source) listenEvents(ctx context.Context) {
-	for streamTuple := range s.streamMap.IterBuffered() {
-		shardID, eventStream := streamTuple.Key, streamTuple.Val
+// savedSequence is the sequence number the position Open resumed from holds for
+// the shard, nil when it has none (a shard that is new, or has delivered
+// nothing).
+func (s *Source) savedSequence(shardID string) (*big.Int, error) {
+	sp, ok := s.state.pos.Shards[shardID]
+	if !ok || sp.SequenceNumber == "" {
+		return nil, nil //nolint:nilnil // nil means "nothing delivered yet"
+	}
+	n, err := parseSequenceNumber(sp.SequenceNumber)
+	if err != nil {
+		return nil, fmt.Errorf("shard %s: saved position: %w", shardID, err)
+	}
+	return n, nil
+}
 
-		s.tomb.Go(func() error {
-			return s.listenShard(ctx, shardID, eventStream)
-		})
+// newItems drops the items whose sequence number is not above *last (records
+// that were already handed to the buffer; Kinesis does not send these, but a
+// repeat must not reach Read, which refuses a shard that goes backwards) and
+// advances *last past the kept ones. repeated is the number dropped.
+func newItems(items []bufferItem, last **big.Int) (kept []bufferItem, repeated int, err error) {
+	for _, item := range items {
+		n, err := parseSequenceNumber(item.seq)
+		if err != nil {
+			return nil, 0, err
+		}
+		if *last != nil && n.Cmp(*last) <= 0 {
+			repeated++
+			continue
+		}
+		*last = n
+		kept = append(kept, item)
+	}
+	return kept, repeated, nil
+}
+
+// send hands an item to Read. It selects on the shutdown signals: a plain send
+// blocks forever when the buffer is full and nobody reads (Teardown would
+// hang). It reports false when the source is shutting down.
+func (s *Source) send(ctx context.Context, item bufferItem) bool {
+	select {
+	case s.buffer <- item:
+		return true
+	case <-s.tomb.Dying():
+		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
 // listenShard forwards the events of one shard subscription to the buffer
-// until the source is torn down. It renews the subscription when Kinesis ends
-// it or when it is about to expire.
+// until the source is torn down or the shard is drained. It renews the
+// subscription when Kinesis ends it or when it is about to expire.
 //
 // Invariant 3: a renewed subscription resumes after the last sequence number
 // delivered to the buffer, never at LATEST, so the renewal cannot skip records.
 // Covered by TestSource_ResubscribeKeepsAllRecords.
-func (s *Source) listenShard(ctx context.Context, shardID string, eventStream *kinesis.SubscribeToShardEventStream) error {
+//
+// start is where the shard's first subscription began, used to renew while the
+// shard has delivered nothing.
+func (s *Source) listenShard(
+	ctx context.Context,
+	shardID string,
+	eventStream *kinesis.SubscribeToShardEventStream,
+	start types.StartingPosition,
+) error {
 	log := sdk.Logger(ctx)
 
 	// lastSeq is the continuation sequence number of the last event whose
 	// records were all handed to the buffer. Empty until the first event.
 	var lastSeq string
+	// subRecords counts the records the current subscription delivered.
+	var subRecords int
+	// lastDelivered is the sequence number of the last record handed to the
+	// buffer (nil before the first). Records of a shard are in increasing
+	// order, so anything at or below it was delivered already.
+	//
+	// It starts at the saved sequence number of the shard: AFTER_SEQUENCE_NUMBER
+	// may send that record again (localstack does), and a repeat of a record
+	// the saved position already covers must be dropped here, not reach Read,
+	// which refuses a shard that goes backwards (kinesis.position_regression).
+	lastDelivered, err := s.savedSequence(shardID)
+	if err != nil {
+		return err
+	}
 
 	refresh := time.NewTimer(s.resubscribeInterval)
 	defer refresh.Stop()
@@ -359,11 +495,13 @@ func (s *Source) listenShard(ctx context.Context, shardID string, eventStream *k
 		if err := eventStream.Close(); err != nil {
 			log.Err(err).Str("shardID", shardID).Msg("error closing expired stream")
 		}
-		var err error
-		eventStream, err = s.resubscribeShard(ctx, shardID, lastSeq)
+		// Keep the old stream when this fails: a nil stream would panic below.
+		next, err := s.resubscribeShard(ctx, shardID, lastSeq, start)
 		if err != nil {
 			return err
 		}
+		eventStream = next
+		subRecords = 0
 		if !refresh.Stop() {
 			select {
 			case <-refresh.C:
@@ -399,12 +537,10 @@ func (s *Source) listenShard(ctx context.Context, shardID string, eventStream *k
 		select {
 		case event, ok := <-eventStream.Events():
 			if !ok || event == nil {
-				// the subscription ended, renew it
-				if stopped() {
-					return nil
-				}
-				if err := eventStream.Err(); err != nil {
-					log.Warn().Err(err).Str("shardID", shardID).Msg("subscription ended with error, resubscribing")
+				// the subscription ended
+				finished, err := s.onStreamEnded(ctx, shardID, eventStream, lastSeq, start, subRecords, stopped)
+				if err != nil || finished {
+					return err
 				}
 				if err := renew(); err != nil {
 					return err
@@ -419,29 +555,37 @@ func (s *Source) listenShard(ctx context.Context, shardID string, eventStream *k
 
 			eventValue := subsEvent.Value
 
-			recs := toRecords(eventValue.Records, s.config.StreamName, shardID)
-			for _, record := range recs {
-				// Select on the shutdown signals: a plain send blocks forever
-				// when the buffer is full and nobody reads (Teardown would hang).
-				select {
-				case s.buffer <- record:
-				case <-s.tomb.Dying():
-					return nil
-				case <-ctx.Done():
+			items, repeated, err := newItems(toItems(eventValue.Records, s.config.StreamName, shardID), &lastDelivered)
+			if err != nil {
+				return fmt.Errorf("shard %s: %w", shardID, err)
+			}
+			if repeated > 0 {
+				log.Warn().Str("shardID", shardID).Int("records", repeated).
+					Msg("Kinesis sent records of this shard again, ignoring them")
+			}
+			for _, item := range items {
+				if !s.send(ctx, item) {
 					return nil
 				}
 			}
-			if len(recs) > 0 {
+			if len(items) > 0 {
 				log.Trace().Msg("sent all records")
 			}
+			subRecords += len(items)
 
 			// The sequence number of the last record is the exact resume
 			// point. The continuation number covers events without records.
 			switch {
-			case len(eventValue.Records) > 0:
-				lastSeq = *eventValue.Records[len(eventValue.Records)-1].SequenceNumber
-			case eventValue.ContinuationSequenceNumber != nil:
+			case len(items) > 0:
+				lastSeq = items[len(items)-1].seq
+			case usableSequenceNumber(eventValue.ContinuationSequenceNumber):
 				lastSeq = *eventValue.ContinuationSequenceNumber
+			}
+
+			// Kinesis lists the child shards in the last event of a closed
+			// shard.
+			if len(eventValue.ChildShards) > 0 {
+				return s.finishShard(ctx, shardID, eventStream)
 			}
 		case <-s.tomb.Dying():
 			log.Debug().Msg("tomb kill called, exiting listener goroutine")
@@ -458,69 +602,289 @@ func (s *Source) listenShard(ctx context.Context, shardID string, eventStream *k
 	}
 }
 
-func (s *Source) subscribeShards(ctx context.Context, position opencdc.Position) error {
-	var startingPosition types.StartingPosition
-	switch {
-	case position != nil:
-		pos, err := parsePosition(position)
-		if err != nil {
-			return err
+// onStreamEnded handles a subscription that ended. It reports finished when the
+// listener is done: the source is stopping, or the shard is drained (and was
+// finished). Otherwise the caller renews the subscription.
+func (s *Source) onStreamEnded(
+	ctx context.Context,
+	shardID string,
+	eventStream *kinesis.SubscribeToShardEventStream,
+	lastSeq string,
+	start types.StartingPosition,
+	subRecords int,
+	stopped func() bool,
+) (finished bool, err error) {
+	if stopped() {
+		return true, nil
+	}
+	if err := eventStream.Err(); err != nil {
+		sdk.Logger(ctx).Warn().Err(err).Str("shardID", shardID).Msg("subscription ended with error, resubscribing")
+		return false, nil
+	}
+	if subRecords > 0 {
+		return false, nil
+	}
+
+	// A subscription that ended cleanly without a record. That is also how an
+	// idle open shard looks, and wrongly declaring a shard drained would skip
+	// its remaining records, so ask the shard itself.
+	exhausted, err := s.shardExhausted(ctx, shardID, lastSeq, start)
+	if err != nil {
+		if stopped() {
+			return true, nil
 		}
+		return true, fmt.Errorf("error checking whether shard %s is drained: %w", shardID, err)
+	}
+	if exhausted {
+		return true, s.finishShard(ctx, shardID, eventStream)
+	}
+	return false, nil
+}
 
-		startingPosition.Type = types.ShardIteratorTypeAfterSequenceNumber
-		startingPosition.SequenceNumber = &pos.SequenceNumber
-	case s.config.StartFromLatest:
-		startingPosition.Type = types.ShardIteratorTypeLatest
-	case !s.config.StartFromLatest:
-		startingPosition.Type = types.ShardIteratorTypeTrimHorizon
+// usableSequenceNumber reports whether a continuation sequence number can be
+// resumed from. Localstack sends "0" at the end of a closed shard; no real
+// sequence number is 0.
+func usableSequenceNumber(seq *string) bool {
+	if seq == nil {
+		return false
+	}
+	n, err := parseSequenceNumber(*seq)
+	return err == nil && n.Sign() > 0
+}
+
+// finishShard handles a closed shard whose records were all read: it tells
+// Read to mark the shard done, then starts the child shards that no longer
+// wait for a parent.
+//
+// Invariant 4: the done marker is queued before any record of a child shard
+// (children start only below), so in every position a child has progress, its
+// parents are done, and a resume reads parents before children.
+func (s *Source) finishShard(ctx context.Context, shardID string, eventStream *kinesis.SubscribeToShardEventStream) error {
+	if err := eventStream.Close(); err != nil {
+		sdk.Logger(ctx).Err(err).Str("shardID", shardID).Msg("error closing stream of drained shard")
+	}
+	if !s.send(ctx, bufferItem{shardID: shardID, done: true}) {
+		return nil
+	}
+	s.mu.Lock()
+	s.drained[shardID] = true
+	s.mu.Unlock()
+	sdk.Logger(ctx).Info().Str("shardID", shardID).Msg("shard drained")
+
+	listing, err := s.listShards(ctx)
+	if err != nil {
+		select {
+		case <-s.tomb.Dying():
+			return nil
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		return fmt.Errorf("error listing shards after shard %s was drained: %w", shardID, err)
+	}
+	return s.startReady(ctx, listing, false)
+}
+
+// maxExhaustChecks bounds the GetRecords calls of one shardExhausted check.
+const maxExhaustChecks = 50
+
+// shardExhausted reports whether the shard is closed and has no record after
+// the position the listener has reached. GetRecords is the authority: it
+// returns no next iterator only at the end of a closed shard, and any record it
+// finds means the shard is not drained. When the check cannot settle (too many
+// empty batches) it answers false, which only makes the listener subscribe
+// again.
+func (s *Source) shardExhausted(ctx context.Context, shardID, lastSeq string, start types.StartingPosition) (bool, error) {
+	from := start
+	if lastSeq != "" {
+		from = types.StartingPosition{Type: types.ShardIteratorTypeAfterSequenceNumber, SequenceNumber: &lastSeq}
+	} else if from.Type == types.ShardIteratorTypeLatest && s.state.pos.StartedAt != nil {
+		from = types.StartingPosition{Type: types.ShardIteratorTypeAtTimestamp, Timestamp: aws.Time(s.state.pos.StartedAt.Add(-5 * time.Second))}
 	}
 
-	s.startingPosition = startingPosition
-	s.subscribedAt = time.Now()
-
-	logEvt := sdk.Logger(ctx).Info().Str("type", string(startingPosition.Type))
-	if seqNum := startingPosition.SequenceNumber; seqNum != nil {
-		logEvt = logEvt.Str("sequenceNumber", *seqNum)
-	}
-	logEvt.Msg("starting position")
-
-	listShardsResponse, err := s.client.ListShards(ctx, &kinesis.ListShardsInput{
-		StreamName: &s.config.StreamName,
+	it, err := s.client.GetShardIterator(ctx, &kinesis.GetShardIteratorInput{
+		StreamName:             &s.config.StreamName,
+		ShardId:                &shardID,
+		ShardIteratorType:      from.Type,
+		StartingSequenceNumber: from.SequenceNumber,
+		Timestamp:              from.Timestamp,
 	})
+	if err != nil {
+		return false, fmt.Errorf("get shard iterator: %w", err)
+	}
+
+	iterator := it.ShardIterator
+	for i := 0; i < maxExhaustChecks && iterator != nil; i++ {
+		out, err := s.client.GetRecords(ctx, &kinesis.GetRecordsInput{
+			ShardIterator: iterator,
+		})
+		if err != nil {
+			return false, fmt.Errorf("get records: %w", err)
+		}
+		if len(out.Records) > 0 {
+			return false, nil
+		}
+		iterator = out.NextShardIterator
+	}
+	return iterator == nil, nil
+}
+
+// listShards lists all shards of the stream, closed ones included, following
+// the pagination (a stream can have more shards than one response holds).
+func (s *Source) listShards(ctx context.Context) ([]types.Shard, error) {
+	var shards []types.Shard
+	var token *string
+	for {
+		in := &kinesis.ListShardsInput{}
+		if token != nil {
+			// NextToken excludes the other parameters.
+			in.NextToken = token
+		} else {
+			in.StreamName = &s.config.StreamName
+		}
+		out, err := s.client.ListShards(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("list shards: %w", err)
+		}
+		shards = append(shards, out.Shards...)
+		if out.NextToken == nil {
+			return shards, nil
+		}
+		token = out.NextToken
+	}
+}
+
+// resolveOpenPosition validates the position Open resumes from against the
+// stream's shards and sets up the state to resume from.
+func (s *Source) resolveOpenPosition(ctx context.Context, position opencdc.Position) error {
+	listing, err := s.listShards(ctx)
 	if err != nil {
 		return fmt.Errorf("error retrieving kinesis shards: %w", err)
 	}
 
-	// get iterators for shards
-	s.shardClients = make(map[string]*kinesis.Client, len(listShardsResponse.Shards))
-	for _, shard := range listShardsResponse.Shards {
-		shardClient, err := common.NewClient(ctx, s.httpClient, s.config.Config)
-		if err != nil {
-			return fmt.Errorf("failed to create client for shard %s: %w", *shard.ShardId, err)
+	st, err := resolvePosition(listing, position, s.config.StartFromLatest, s.firstRun, time.Now())
+	if err != nil {
+		return err
+	}
+	s.state = st
+	s.trk = newTracker(st.pos)
+	s.mu.Lock()
+	for id, sp := range st.pos.Shards {
+		if sp.Done {
+			s.drained[id] = true
 		}
-		s.shardClients[*shard.ShardId] = shardClient
+	}
+	s.mu.Unlock()
 
-		subscriptionResponse, err := shardClient.SubscribeToShard(ctx, &kinesis.SubscribeToShardInput{
-			ConsumerARN:      s.consumerARN,
-			ShardId:          shard.ShardId,
-			StartingPosition: &startingPosition,
-		})
-		if err != nil {
-			return fmt.Errorf("error creating stream subscription: %w", err)
-		}
+	sdk.Logger(ctx).Info().
+		Bool("fresh", st.fresh).
+		Bool("startFromLatest", s.config.StartFromLatest).
+		Int("shardsInPosition", len(st.pos.Shards)).
+		Int("shardsInStream", len(listing)).
+		Msg("starting position")
+	return nil
+}
 
-		s.streamMap.Set(*shard.ShardId, subscriptionResponse.GetStream())
-		sdk.Logger(ctx).Info().Str("shardID", *shard.ShardId).Msg("subscribed to shard")
+// subscribeShards starts the shards that can be read now.
+func (s *Source) subscribeShards(ctx context.Context) error {
+	// List again: the consumer registration can take a while, and shards may
+	// have been created since Open resolved the position.
+	listing, err := s.listShards(ctx)
+	if err != nil {
+		return fmt.Errorf("error retrieving kinesis shards: %w", err)
 	}
 
+	// The listeners use tomb.Go, so it is created here, before the first one.
+	s.tomb = &tomb.Tomb{}
+	return s.startReady(ctx, listing, true)
+}
+
+// startReady subscribes the shards of the listing that are not being read yet,
+// are not drained and whose parents are drained.
+func (s *Source) startReady(ctx context.Context, listing []types.Shard, initial bool) error {
+	select {
+	case <-s.tomb.Dying():
+		return nil
+	default:
+	}
+
+	listed := make(map[string]bool, len(listing))
+	for _, sh := range listing {
+		listed[*sh.ShardId] = true
+	}
+
+	var todo []types.Shard
+	s.mu.Lock()
+	for _, sh := range listing {
+		id := *sh.ShardId
+		if s.started[id] || s.drained[id] || !parentsDrained(sh, listed, s.drained) {
+			continue
+		}
+		s.started[id] = true
+		todo = append(todo, sh)
+	}
+	s.mu.Unlock()
+
+	for _, sh := range todo {
+		id := *sh.ShardId
+		if err := s.startShard(ctx, id, startFor(id, s.state, initial, s.config.StartFromLatest)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startShard subscribes to a shard and starts its listener.
+func (s *Source) startShard(ctx context.Context, shardID string, start types.StartingPosition) error {
+	shardClient, err := common.NewClient(ctx, s.httpClient, s.config.Config)
+	if err != nil {
+		return fmt.Errorf("failed to create client for shard %s: %w", shardID, err)
+	}
+	s.mu.Lock()
+	s.shardClients[shardID] = shardClient
+	s.mu.Unlock()
+
+	logEvt := sdk.Logger(ctx).Info().Str("shardID", shardID).Str("type", string(start.Type))
+	if start.SequenceNumber != nil {
+		logEvt = logEvt.Str("sequenceNumber", *start.SequenceNumber)
+	}
+
+	subscriptionResponse, err := shardClient.SubscribeToShard(ctx, &kinesis.SubscribeToShardInput{
+		ConsumerARN:      s.consumerARN,
+		ShardId:          aws.String(shardID),
+		StartingPosition: &start,
+	})
+	if err != nil {
+		if start.SequenceNumber != nil {
+			err = expiredError(shardID, *start.SequenceNumber, err)
+		}
+		return fmt.Errorf("error creating stream subscription for shard %s: %w", shardID, err)
+	}
+	logEvt.Msg("subscribed to shard")
+
+	stream := subscriptionResponse.GetStream()
+	if stream == nil {
+		return fmt.Errorf("subscription to shard %s has no event stream", shardID)
+	}
+	s.streamMap.Set(shardID, stream)
+	s.mu.Lock()
+	s.launched = true
+	s.mu.Unlock()
+	s.tomb.Go(func() error {
+		return s.listenShard(ctx, shardID, stream, start)
+	})
 	return nil
 }
 
 // resubscribeShard subscribes to a shard again. It resumes after lastSeq when
-// the shard delivered something, otherwise it uses the position Open started
-// from.
-func (s *Source) resubscribeShard(ctx context.Context, shardID, lastSeq string) (*kinesis.SubscribeToShardEventStream, error) {
-	startingPosition := s.startingPosition
+// the shard delivered something, otherwise it uses the position the shard
+// started from.
+func (s *Source) resubscribeShard(
+	ctx context.Context,
+	shardID, lastSeq string,
+	start types.StartingPosition,
+) (*kinesis.SubscribeToShardEventStream, error) {
+	startingPosition := start
 	switch {
 	case lastSeq != "":
 		startingPosition = types.StartingPosition{
@@ -529,16 +893,24 @@ func (s *Source) resubscribeShard(ctx context.Context, shardID, lastSeq string) 
 		}
 	case startingPosition.Type == types.ShardIteratorTypeLatest:
 		// Nothing arrived on this shard yet. LATEST now would skip what was
-		// written since the subscription started, so anchor on the time Open
-		// subscribed. The margin covers clock skew with the service; a
+		// written since the subscription started, so anchor on the time the
+		// pipeline started. The margin covers clock skew with the service; a
 		// duplicate is acceptable, a skipped record is not.
+		at := time.Now()
+		if s.state.pos.StartedAt != nil {
+			at = *s.state.pos.StartedAt
+		}
 		startingPosition = types.StartingPosition{
 			Type:      types.ShardIteratorTypeAtTimestamp,
-			Timestamp: aws.Time(s.subscribedAt.Add(-5 * time.Second)),
+			Timestamp: aws.Time(at.Add(-5 * time.Second)),
 		}
 	}
 
-	subscriptionResponse, err := s.shardClients[shardID].SubscribeToShard(ctx, &kinesis.SubscribeToShardInput{
+	s.mu.Lock()
+	shardClient := s.shardClients[shardID]
+	s.mu.Unlock()
+
+	subscriptionResponse, err := shardClient.SubscribeToShard(ctx, &kinesis.SubscribeToShardInput{
 		ConsumerARN:      s.consumerARN,
 		ShardId:          aws.String(shardID),
 		StartingPosition: &startingPosition,
@@ -548,17 +920,10 @@ func (s *Source) resubscribeShard(ctx context.Context, shardID, lastSeq string) 
 	}
 
 	stream := subscriptionResponse.GetStream()
+	if stream == nil {
+		return nil, fmt.Errorf("subscription to shard %s has no event stream", shardID)
+	}
 	s.streamMap.Set(shardID, stream)
 	sdk.Logger(ctx).Info().Str("shardID", shardID).Msg("resubscribed to shard")
 	return stream, nil
-}
-
-func parsePosition(pos opencdc.Position) (kinesisPosition, error) {
-	var kinPos kinesisPosition
-	err := json.Unmarshal(pos, &kinPos)
-	if err != nil {
-		return kinPos, fmt.Errorf("failed to parse sdk position: %w", err)
-	}
-
-	return kinPos, nil
 }

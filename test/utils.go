@@ -114,6 +114,69 @@ func SetupTestStream(ctx context.Context, is *is.I) (streamName string, cleanup 
 	}
 }
 
+// SetupTestStreamWithShards creates a stream with n shards and returns its name
+// and a function to delete it.
+func SetupTestStreamWithShards(ctx context.Context, is *is.I, n int32) (streamName string, cleanup func()) {
+	client := NewTestClient(ctx, is)
+
+	streamName = RandomStreamName("stream_")
+	_, err := client.CreateStream(ctx, &kinesis.CreateStreamInput{
+		StreamName: &streamName,
+		ShardCount: aws.Int32(n),
+	})
+	is.NoErr(err)
+	WaitStreamActive(ctx, is, client, streamName)
+
+	return streamName, func() {
+		_, err := client.DeleteStream(ctx, &kinesis.DeleteStreamInput{
+			EnforceConsumerDeletion: aws.Bool(true),
+			StreamName:              &streamName,
+		})
+		is.NoErr(err)
+	}
+}
+
+// WaitStreamActive waits until the stream is ACTIVE (after creating it or
+// changing its shards).
+func WaitStreamActive(ctx context.Context, is *is.I, client *kinesis.Client, streamName string) {
+	err := backoff.Retry(func() error {
+		out, err := client.DescribeStream(ctx, &kinesis.DescribeStreamInput{StreamName: &streamName})
+		if err != nil {
+			return fmt.Errorf("failed to describe stream: %w", err)
+		}
+		if out.StreamDescription.StreamStatus != types.StreamStatusActive {
+			return fmt.Errorf("stream %s is not active", streamName)
+		}
+		return nil
+	}, backoff.NewExponentialBackOff())
+	is.NoErr(err)
+}
+
+// OpenShardHashKeys returns the starting hash key of every open shard, by shard
+// ID. A record put with ExplicitHashKey set to it lands in that shard.
+func OpenShardHashKeys(ctx context.Context, is *is.I, client *kinesis.Client, streamName string) map[string]string {
+	out, err := client.ListShards(ctx, &kinesis.ListShardsInput{StreamName: &streamName})
+	is.NoErr(err)
+	keys := map[string]string{}
+	for _, sh := range out.Shards {
+		if sh.SequenceNumberRange.EndingSequenceNumber == nil {
+			keys[*sh.ShardId] = *sh.HashKeyRange.StartingHashKey
+		}
+	}
+	return keys
+}
+
+// PutRecordToHashKey writes one record to the shard that owns hashKey.
+func PutRecordToHashKey(ctx context.Context, is *is.I, client *kinesis.Client, streamName, hashKey, data string) {
+	_, err := client.PutRecord(ctx, &kinesis.PutRecordInput{
+		StreamName:      aws.String(streamName),
+		PartitionKey:    aws.String("pk"),
+		ExplicitHashKey: aws.String(hashKey),
+		Data:            []byte(data),
+	})
+	is.NoErr(err)
+}
+
 func DeleteStream(ctx context.Context, is *is.I, client *kinesis.Client, streamName string) {
 	_, err := client.DeleteStream(ctx, &kinesis.DeleteStreamInput{
 		EnforceConsumerDeletion: aws.Bool(true),

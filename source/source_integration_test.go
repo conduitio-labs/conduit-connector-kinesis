@@ -101,6 +101,7 @@ func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 	raw := newTestSource(streamName)
 	raw.config.StartFromLatest = true
 	raw.resubscribeInterval = time.Second
+	is.NoErr(raw.LifecycleOnCreated(ctx, nil))
 	is.NoErr(raw.Open(ctx, nil))
 	defer func() { is.NoErr(raw.Teardown(ctx)) }()
 
