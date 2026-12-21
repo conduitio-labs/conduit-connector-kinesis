@@ -581,11 +581,11 @@ func (s *Source) listenShard(
 				if err := verifyResume(shardID, pending, aws.ToString(records[0].SequenceNumber)); err != nil {
 					return err
 				}
-				// The resume record was delivered before (it is in the saved
-				// position or already in the buffer); only the proof was
-				// needed.
+				// The resume record and anything before it were delivered
+				// before (they are in the saved position or already in the
+				// buffer); only the proof was needed.
+				records = dropThrough(records, pending)
 				pending = ""
-				records = records[1:]
 			}
 
 			items, repeated, err := newItems(toItems(records, s.config.StreamName, shardID), &lastDelivered)
@@ -647,6 +647,20 @@ func (s *Source) listenShard(
 			}
 		}
 	}
+}
+
+// dropThrough drops the leading records whose sequence number is not above seq,
+// a valid sequence number (verifyResume parsed it).
+func dropThrough(records []types.Record, seq string) []types.Record {
+	limit, _ := parseSequenceNumber(seq)
+	for len(records) > 0 {
+		n, err := parseSequenceNumber(aws.ToString(records[0].SequenceNumber))
+		if err != nil || n.Cmp(limit) > 0 {
+			break
+		}
+		records = records[1:]
+	}
+	return records
 }
 
 // atRecord is the starting position AT a record's sequence number.

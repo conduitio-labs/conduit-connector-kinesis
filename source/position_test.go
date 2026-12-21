@@ -282,6 +282,8 @@ func TestStartAnchor(t *testing.T) {
 func TestVerifyResume(t *testing.T) {
 	is := is.New(t)
 	is.NoErr(verifyResume("s-0", "100", "100"))
+	// an older record is still there, so the resume record is too
+	is.NoErr(verifyResume("s-0", "100", "99"))
 	is.Equal(errCode(verifyResume("s-0", "100", "250")), CodePositionExpired)
 	is.Equal(errCode(verifyResume("s-0", "100", "")), CodePositionExpired)
 }

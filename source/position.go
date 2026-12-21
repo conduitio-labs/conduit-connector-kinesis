@@ -564,16 +564,23 @@ func resumeGapError(shardID, want, got string) error {
 	}
 }
 
-// verifyResume checks the first record a subscription delivered when it started
-// AT the sequence number want.
+// verifyResume checks the first record (sequence number got) a subscription
+// delivered when it started AT the sequence number want.
 //
 // Invariant 3 (at-least-once): records are read past a resume point only when
 // the record at the resume point is still in the shard. Kinesis trims the
-// oldest records first, so when that record is there, every record after it is
-// there too and nothing was skipped.
+// oldest records first, so a delivered record at or before want shows that want
+// and every record after it are still there and nothing was skipped. A record
+// before want is accepted because localstack sometimes starts one record early;
+// it was delivered already and the listener drops it.
 func verifyResume(shardID, want, got string) error {
+	w, err := parseSequenceNumber(want)
+	if err != nil {
+		return invalidPosition(fmt.Sprintf("shard %s: invalid resume sequence number", shardID), err)
+	}
+	g, err := parseSequenceNumber(got)
 	// guard: resume-record-continuity tests=TestListenShard_ResumeRecord|TestSource_ResumeDetectsClampedSequenceNumber|TestSource_RenewalDetectsClampedSequenceNumber
-	if got != want {
+	if err != nil || g.Cmp(w) > 0 {
 		return resumeGapError(shardID, want, got)
 	}
 	return nil

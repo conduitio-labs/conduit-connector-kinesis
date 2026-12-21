@@ -154,8 +154,8 @@ func TestListenShard_ResumeRecordVerified(t *testing.T) {
 
 	empty := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
 	empty.Value.ContinuationSequenceNumber = aws.String("100")
-	feed.ch <- empty // an event without records proves nothing yet
-	feed.ch <- eventOf("100", "101")
+	feed.ch <- empty                       // an event without records proves nothing yet
+	feed.ch <- eventOf("99", "100", "101") // localstack can start one record early
 	got, err := readWithin(t, s)
 	is.NoErr(err)
 	is.Equal(got, "d-101")
