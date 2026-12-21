@@ -6,7 +6,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.51.1
 	github.com/aws/aws-sdk-go-v2/config v1.34.2
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.2
-	github.com/aws/aws-sdk-go-v2/service/kinesis v1.60.0
+	github.com/aws/aws-sdk-go-v2/service/kinesis v1.60.2
 	github.com/aws/smithy-go v1.31.2
 	github.com/conduitio/conduit-connector-sdk v0.18.2
 	github.com/google/uuid v1.6.0
@@ -42,7 +42,7 @@ require (
 	github.com/Masterminds/goutils v1.1.1 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
 	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
-	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.31 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.1 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.16 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.19 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.19 // indirect
