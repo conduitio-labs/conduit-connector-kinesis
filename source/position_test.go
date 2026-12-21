@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -72,6 +73,7 @@ func TestDecodePosition(t *testing.T) {
 		{name: "v0.2.2 position", in: string(legacy), wantLegacy: true},
 		{name: "version 1", in: `{"version":1,"shards":{"s-0":{"sequenceNumber":"123"},"s-1":{"done":true}}}`, wantShards: 2},
 		{name: "version 1 with startedAt", in: `{"version":1,"startedAt":"2026-12-01T10:00:00Z","shards":{}}`},
+		{name: "version 1 with serverStartedAt", in: `{"version":1,"serverStartedAt":"2026-12-01T10:00:00Z","shards":{}}`},
 		{name: "unknown version", in: `{"version":2,"shards":{}}`, wantCode: CodePositionVersionUnsupported},
 		{name: "version 0", in: `{"version":0,"shards":{}}`, wantCode: CodePositionVersionUnsupported},
 		{name: "not json", in: `kinesis`, wantCode: CodePositionInvalid},
@@ -103,20 +105,39 @@ func TestResolvePosition(t *testing.T) {
 
 	t.Run("no position", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("s-0", "s-1"), nil, false, true, now)
+		st, err := resolvePosition(shardsOf("s-0", "s-1"), nil, false, true, now, &now)
 		is.NoErr(err)
 		is.True(st.fresh)
-		is.True(st.pos.StartedAt == nil)
+		is.True(st.pos.ServerStartedAt == nil)
 	})
 	t.Run("no position, from latest records when it started", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("s-0"), nil, true, true, now)
+		st, err := resolvePosition(shardsOf("s-0"), nil, true, true, now, &now)
 		is.NoErr(err)
-		is.Equal(*st.pos.StartedAt, now)
+		is.Equal(*st.pos.ServerStartedAt, now)
+	})
+	t.Run("no position, from latest, host clock ahead of AWS: anchored on AWS's clock", func(t *testing.T) {
+		is := is.New(t)
+		st, err := resolvePosition(shardsOf("s-0"), nil, true, true, now.Add(time.Hour), &now)
+		is.NoErr(err)
+		is.Equal(*st.pos.ServerStartedAt, now)
+	})
+	t.Run("no position, from latest, no AWS time: refused", func(t *testing.T) {
+		is := is.New(t)
+		_, err := resolvePosition(shardsOf("s-0"), nil, true, true, now, nil)
+		is.Equal(errCode(err), CodeServerTimeUnavailable)
+	})
+	t.Run("0.3.0 host-clock startedAt is not trusted", func(t *testing.T) {
+		is := is.New(t)
+		st, err := resolvePosition(shardsOf("s-0", "s-1"),
+			opencdc.Position(`{"version":1,"startedAt":"2026-12-01T10:00:00Z","shards":{"s-0":{"sequenceNumber":"5"}}}`), true, false, now, &now)
+		is.NoErr(err)
+		is.True(st.pos.ServerStartedAt == nil)
+		is.Equal(startFor("s-1", st, true, true).Type, types.ShardIteratorTypeTrimHorizon)
 	})
 	t.Run("no position, from latest, connector has run before: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("s-0"), nil, true, false, now)
+		_, err := resolvePosition(shardsOf("s-0"), nil, true, false, now, &now)
 		is.Equal(errCode(err), CodeStartPositionLost)
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -125,18 +146,18 @@ func TestResolvePosition(t *testing.T) {
 	})
 	t.Run("empty position counts as no position", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position{}, true, false, now)
+		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position{}, true, false, now, &now)
 		is.Equal(errCode(err), CodeStartPositionLost)
 	})
 	t.Run("no position, from the trim horizon, connector has run before: re-reads", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("s-0"), nil, false, false, now)
+		st, err := resolvePosition(shardsOf("s-0"), nil, false, false, now, &now)
 		is.NoErr(err)
 		is.True(st.fresh)
 	})
 	t.Run("v0.2.2 position, one shard: migrated", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("shardId-000000000000"), legacy, false, true, now)
+		st, err := resolvePosition(shardsOf("shardId-000000000000"), legacy, false, true, now, &now)
 		is.NoErr(err)
 		is.Equal(st.pos.Shards["shardId-000000000000"].SequenceNumber,
 			"49681356009723455645921979218468789677022021613959249922")
@@ -144,7 +165,7 @@ func TestResolvePosition(t *testing.T) {
 	})
 	t.Run("v0.2.2 position, several shards: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now, &now)
 		is.Equal(errCode(err), CodeLegacyPositionAmbiguous)
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -154,24 +175,24 @@ func TestResolvePosition(t *testing.T) {
 	t.Run("v0.2.2 position, stream with a closed parent: refused", func(t *testing.T) {
 		is := is.New(t)
 		// one open shard plus its closed parent is still two shards
-		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now, &now)
 		is.Equal(errCode(err), CodeLegacyPositionAmbiguous)
 	})
 	t.Run("v0.2.2 position, other shard: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("shardId-000000000007"), legacy, false, true, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000007"), legacy, false, true, now, &now)
 		is.Equal(errCode(err), CodeLegacyPositionShardMismatch)
 	})
 	t.Run("shard gone from the stream, not drained: refused", func(t *testing.T) {
 		is := is.New(t)
 		_, err := resolvePosition(shardsOf("s-1"),
-			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5"},"s-1":{"sequenceNumber":"7"}}}`), false, true, now)
+			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5"},"s-1":{"sequenceNumber":"7"}}}`), false, true, now, &now)
 		is.Equal(errCode(err), CodeShardMissing)
 	})
 	t.Run("drained shard gone from the stream: pruned", func(t *testing.T) {
 		is := is.New(t)
 		st, err := resolvePosition(shardsOf("s-1"),
-			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5","done":true},"s-1":{"sequenceNumber":"7"}}}`), false, true, now)
+			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5","done":true},"s-1":{"sequenceNumber":"7"}}}`), false, true, now, &now)
 		is.NoErr(err)
 		_, kept := st.pos.Shards["s-0"]
 		is.True(!kept)
@@ -179,7 +200,7 @@ func TestResolvePosition(t *testing.T) {
 	})
 	t.Run("unknown version: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position(`{"version":9,"shards":{}}`), false, true, now)
+		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position(`{"version":9,"shards":{}}`), false, true, now, &now)
 		is.Equal(errCode(err), CodePositionVersionUnsupported)
 	})
 }
@@ -187,7 +208,7 @@ func TestResolvePosition(t *testing.T) {
 func TestStartFor(t *testing.T) {
 	startedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	withProgress := resumeState{pos: position{Version: 1, Shards: map[string]shardPosition{"s-0": {SequenceNumber: "42"}}}}
-	resumedLatest := resumeState{pos: position{Version: 1, StartedAt: &startedAt, Shards: map[string]shardPosition{"s-0": {SequenceNumber: "42"}}}}
+	resumedLatest := resumeState{pos: position{Version: 1, ServerStartedAt: &startedAt, Shards: map[string]shardPosition{"s-0": {SequenceNumber: "42"}}}}
 
 	tests := []struct {
 		name    string
@@ -198,7 +219,8 @@ func TestStartFor(t *testing.T) {
 		want    types.ShardIteratorType
 		wantSeq string
 	}{
-		{name: "shard with progress resumes after it", shard: "s-0", st: withProgress, initial: true, want: types.ShardIteratorTypeAfterSequenceNumber, wantSeq: "42"},
+		{name: "shard with progress resumes at its last record", shard: "s-0", st: withProgress, initial: true, want: types.ShardIteratorTypeAtSequenceNumber, wantSeq: "42"},
+		{name: "shard with progress resumes at its last record, also from latest", shard: "s-0", st: resumedLatest, latest: true, want: types.ShardIteratorTypeAtSequenceNumber, wantSeq: "42"},
 		{name: "new shard on a resume starts at the oldest record", shard: "s-1", st: withProgress, initial: true, want: types.ShardIteratorTypeTrimHorizon},
 		{name: "new shard on a resume is never LATEST", shard: "s-1", st: withProgress, initial: true, latest: true, want: types.ShardIteratorTypeTrimHorizon},
 		{name: "new shard when the pipeline started from latest anchors on the start time", shard: "s-1", st: resumedLatest, initial: true, latest: true, want: types.ShardIteratorTypeAtTimestamp},
@@ -207,7 +229,7 @@ func TestStartFor(t *testing.T) {
 		{name: "child shard on a fresh start from the oldest", shard: "s-2", st: resumeState{fresh: true, pos: newPosition()}, want: types.ShardIteratorTypeTrimHorizon},
 		{
 			name: "child shard on a fresh start from latest is never LATEST", shard: "s-2", latest: true,
-			st: resumeState{fresh: true, pos: position{Version: 1, StartedAt: &startedAt, Shards: map[string]shardPosition{}}}, want: types.ShardIteratorTypeAtTimestamp,
+			st: resumeState{fresh: true, pos: position{Version: 1, ServerStartedAt: &startedAt, Shards: map[string]shardPosition{}}}, want: types.ShardIteratorTypeAtTimestamp,
 		},
 	}
 	for _, tc := range tests {
@@ -223,6 +245,45 @@ func TestStartFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The anchor of a start from LATEST is the earlier of the host clock and AWS's
+// clock. Connector 0.3.0 used the host clock alone: a host ahead of AWS put the
+// anchor after records the first run had not read yet.
+func TestStartAnchor(t *testing.T) {
+	aws := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		host time.Time
+		want time.Time
+	}{
+		{name: "host clock an hour ahead", host: aws.Add(time.Hour), want: aws},
+		{name: "host clock ten seconds ahead", host: aws.Add(10 * time.Second), want: aws},
+		{name: "host clock behind", host: aws.Add(-time.Minute), want: aws.Add(-time.Minute)},
+		{name: "clocks agree", host: aws, want: aws},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			got, err := startAnchor(tc.host, &aws)
+			is.NoErr(err)
+			is.Equal(got, tc.want)
+		})
+	}
+	t.Run("no AWS time", func(t *testing.T) {
+		is := is.New(t)
+		_, err := startAnchor(aws, nil)
+		is.Equal(errCode(err), CodeServerTimeUnavailable)
+		_, err = startAnchor(aws, &time.Time{})
+		is.Equal(errCode(err), CodeServerTimeUnavailable)
+	})
+}
+
+func TestVerifyResume(t *testing.T) {
+	is := is.New(t)
+	is.NoErr(verifyResume("s-0", "100", "100"))
+	is.Equal(errCode(verifyResume("s-0", "100", "250")), CodePositionExpired)
+	is.Equal(errCode(verifyResume("s-0", "100", "")), CodePositionExpired)
 }
 
 func TestParentsDrained(t *testing.T) {
@@ -302,7 +363,7 @@ func TestPositionEncodeDecodeProperty(t *testing.T) {
 		p := newPosition()
 		if rapid.Bool().Draw(t, "hasStartedAt") {
 			at := time.Unix(rapid.Int64Range(1, 4_000_000_000).Draw(t, "unix"), 0).UTC()
-			p.StartedAt = &at
+			p.ServerStartedAt = &at
 		}
 		n := rapid.IntRange(0, 12).Draw(t, "shards")
 		for i := 0; i < n; i++ {
@@ -403,7 +464,8 @@ func TestResumeProperty(t *testing.T) {
 			return
 		}
 		cut := rapid.IntRange(0, len(order)-1).Draw(t, "cut")
-		st, err := resolvePosition(shardsOf(ids...), positions[cut], false, true, time.Now())
+		now := time.Now()
+		st, err := resolvePosition(shardsOf(ids...), positions[cut], false, true, now, &now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -423,8 +485,14 @@ func TestResumeProperty(t *testing.T) {
 					resumed = append(resumed, seq)
 					continue
 				}
-				if start.Type != types.ShardIteratorTypeAfterSequenceNumber {
+				if start.Type != types.ShardIteratorTypeAtSequenceNumber {
 					t.Fatalf("unexpected start %s for shard %s", start.Type, id)
+				}
+				// The subscription starts AT the shard's last delivered record,
+				// which must exist for verifyResume to pass; the listener drops
+				// it, so only the records after it are read.
+				if !slices.Contains(perShard[id], *start.SequenceNumber) {
+					t.Fatalf("shard %s resumes at %s, which is not one of its records", id, *start.SequenceNumber)
 				}
 				a, _ := parseSequenceNumber(seq)
 				b, _ := parseSequenceNumber(*start.SequenceNumber)

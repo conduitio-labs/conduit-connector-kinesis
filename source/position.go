@@ -33,13 +33,15 @@ import (
 // them, so a position has to say where every shard is. A position (version 1)
 // is a JSON document:
 //
-//	{"version":1,"startedAt":"...","shards":{"shardId-0":{"sequenceNumber":"4968..."},"shardId-1":{"done":true}}}
+//	{"version":1,"serverStartedAt":"...","shards":{"shardId-0":{"sequenceNumber":"4968..."},"shardId-1":{"done":true}}}
 //
 // "shards" maps a shard ID to the sequence number of the last record of that
 // shard that the source handed to Read, or marks the shard as drained
-// ("done": a closed shard whose records were all read). "startedAt" is set only
-// when the pipeline first started from LATEST; it anchors the shards that have
-// no entry yet.
+// ("done": a closed shard whose records were all read). "serverStartedAt" is
+// set only when the pipeline first started from LATEST; it anchors the shards
+// that have no entry yet. It is AWS's clock, not the Conduit host's (see
+// startAnchor). Connector 0.3.0 wrote "startedAt" from the host clock instead;
+// that value is not trusted and is ignored (see startFor).
 //
 // The position attached to a record is the state after that record in the order
 // Read returned records (Source.Read is the only writer). The engine acks in
@@ -91,6 +93,10 @@ const (
 	// CodeStartPositionLost: the pipeline has run before, nothing was
 	// acknowledged, and startFromLatest would start at the tip again.
 	CodeStartPositionLost = "kinesis.start_position_lost"
+	// CodeServerTimeUnavailable: a first start from LATEST needs the time of
+	// the Kinesis service to anchor the shards that have no record yet, and
+	// the service response had no usable Date header.
+	CodeServerTimeUnavailable = "kinesis.server_time_unavailable"
 )
 
 // PositionError is a user-facing error with a stable code, the configuration
@@ -143,9 +149,11 @@ type position struct {
 	// DowngradeGuard is always downgradeGuard; see there.
 	DowngradeGuard int `json:"sequenceNumber"`
 
-	Version   int                      `json:"version"`
-	StartedAt *time.Time               `json:"startedAt,omitempty"`
-	Shards    map[string]shardPosition `json:"shards"`
+	Version int `json:"version"`
+	// ServerStartedAt is when the pipeline first started from LATEST, by the
+	// clock of the Kinesis service (see startAnchor). Nil otherwise.
+	ServerStartedAt *time.Time               `json:"serverStartedAt,omitempty"`
+	Shards          map[string]shardPosition `json:"shards"`
 }
 
 func newPosition() position {
@@ -165,9 +173,9 @@ func (p position) encode() opencdc.Position {
 
 func (p position) clone() position {
 	c := position{DowngradeGuard: downgradeGuard, Version: p.Version, Shards: make(map[string]shardPosition, len(p.Shards))}
-	if p.StartedAt != nil {
-		t := *p.StartedAt
-		c.StartedAt = &t
+	if p.ServerStartedAt != nil {
+		t := *p.ServerStartedAt
+		c.ServerStartedAt = &t
 	}
 	for k, v := range p.Shards {
 		c.Shards[k] = v
@@ -196,11 +204,11 @@ func invalidPosition(detail string, err error) error {
 // read with certainty is an error.
 func decodePosition(raw opencdc.Position) (decoded, error) {
 	var w struct {
-		Version        *int                     `json:"version"`
-		StartedAt      *time.Time               `json:"startedAt"`
-		Shards         map[string]shardPosition `json:"shards"`
-		SequenceNumber json.RawMessage          `json:"sequenceNumber"`
-		ShardID        string                   `json:"shardId"`
+		Version         *int                     `json:"version"`
+		ServerStartedAt *time.Time               `json:"serverStartedAt"`
+		Shards          map[string]shardPosition `json:"shards"`
+		SequenceNumber  json.RawMessage          `json:"sequenceNumber"`
+		ShardID         string                   `json:"shardId"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return decoded{}, invalidPosition("the saved position is not valid JSON", err)
@@ -222,7 +230,12 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 		}
 	}
 
-	p := position{DowngradeGuard: downgradeGuard, Version: positionVersion, StartedAt: w.StartedAt, Shards: w.Shards}
+	// A "startedAt" written by connector 0.3.0 is dropped here on purpose: it
+	// came from the host clock, which can be ahead of AWS, and anchoring on it
+	// could skip records. Without an anchor the shards that have no entry start
+	// at TRIM_HORIZON (startFor): records written before the pipeline started
+	// can be read, none is skipped.
+	p := position{DowngradeGuard: downgradeGuard, Version: positionVersion, ServerStartedAt: w.ServerStartedAt, Shards: w.Shards}
 	if p.Shards == nil {
 		p.Shards = map[string]shardPosition{}
 	}
@@ -321,7 +334,10 @@ type resumeState struct {
 // There is no case in which an unreadable or unverifiable position is
 // replaced by LATEST or TRIM_HORIZON: that could skip or silently re-read
 // records.
-func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest, firstRun bool, now time.Time) (resumeState, error) {
+//
+// hostNow is the Conduit host's clock and serverNow the Kinesis service's (nil
+// when the response had no usable Date header); see startAnchor.
+func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest, firstRun bool, hostNow time.Time, serverNow *time.Time) (resumeState, error) {
 	if len(raw) == 0 {
 		// Invariant 3: no saved position on a pipeline that has run before
 		// means nothing was acknowledged (Conduit stores a position only
@@ -341,8 +357,11 @@ func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLates
 		}
 		p := newPosition()
 		if startFromLatest {
-			t := now
-			p.StartedAt = &t
+			at, err := startAnchor(hostNow, serverNow)
+			if err != nil {
+				return resumeState{}, err
+			}
+			p.ServerStartedAt = &at
 		}
 		return resumeState{pos: p, fresh: true}, nil
 	}
@@ -419,9 +438,50 @@ func migrateLegacy(l legacyPosition, listing []types.Shard) (resumeState, error)
 	return resumeState{pos: p}, nil
 }
 
+// anchorMargin is subtracted from the start anchor. The anchor is already the
+// Kinesis service's clock (startAnchor); the margin covers the skew between the
+// AWS host that answered the request and the one that stamps
+// ApproximateArrivalTimestamp, and the Date header's one-second resolution. A
+// duplicate is acceptable, a skipped record is not.
+const anchorMargin = 5 * time.Second
+
+// startAnchor returns the instant a first start from LATEST is anchored on: the
+// earlier of the host clock and the Kinesis service's clock (the Date header of
+// a response received before any shard was subscribed).
+//
+// AT_TIMESTAMP compares the anchor with ApproximateArrivalTimestamp, which AWS
+// stamps with its own clock. Connector 0.3.0 used the host clock alone, so a
+// host running more than the margin ahead of AWS skipped the records written
+// in between. The earlier of the two clocks skips nothing as long as either
+// one is right; a clock that is behind only re-reads records.
+//
+// Invariant 3 (no record skipped): without the service's time there is no
+// anchor that is known not to be late, so the start fails closed.
+func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
+	if serverNow == nil || serverNow.IsZero() {
+		return time.Time{}, &PositionError{
+			Code:       CodeServerTimeUnavailable,
+			ConfigPath: "startFromLatest",
+			Detail: "the Kinesis response had no usable Date header, so the time the pipeline starts at cannot be taken from AWS's clock; " +
+				"the host clock alone could be ahead of AWS and skip records",
+			Fix: "check that nothing between Conduit and the Kinesis endpoint (proxy, aws.url) strips the Date response header, " +
+				"or set startFromLatest to false to read the stream from the oldest retained record",
+		}
+	}
+	// guard: start-anchor-server-time tests=TestStartAnchor|TestSource_StartFromLatestSkewedHostClock
+	if serverNow.Before(hostNow) {
+		return serverNow.UTC(), nil
+	}
+	return hostNow.UTC(), nil
+}
+
 // startFor returns where a shard subscription starts.
 //
-//   - A shard with progress resumes after its last sequence number.
+//   - A shard with progress resumes AT its last sequence number, so the record
+//     the saved position ends on is delivered again first. That record is the
+//     proof that nothing between it and the next one expired (verifyResume);
+//     AFTER_SEQUENCE_NUMBER would leave no way to tell a clamped start from a
+//     continuous one.
 //   - A shard without progress starts at the oldest record (TRIM_HORIZON), or at
 //     the time the pipeline started when it started from LATEST. Never at LATEST
 //     later on: the shard may have received records since, and LATEST would skip
@@ -429,9 +489,11 @@ func migrateLegacy(l legacyPosition, listing []types.Shard) (resumeState, error)
 //   - On a first start the initial shards honor startFromLatest.
 func startFor(shardID string, st resumeState, initial, startFromLatest bool) types.StartingPosition {
 	if sp, ok := st.pos.Shards[shardID]; ok && sp.SequenceNumber != "" {
+		seq := sp.SequenceNumber
+		// guard: resume-at-saved-record tests=TestStartFor|TestSource_ResumeDetectsClampedSequenceNumber
 		return types.StartingPosition{
-			Type:           types.ShardIteratorTypeAfterSequenceNumber,
-			SequenceNumber: &sp.SequenceNumber,
+			Type:           types.ShardIteratorTypeAtSequenceNumber,
+			SequenceNumber: &seq,
 		}
 	}
 	if st.fresh && initial {
@@ -440,9 +502,8 @@ func startFor(shardID string, st resumeState, initial, startFromLatest bool) typ
 		}
 		return types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}
 	}
-	if st.pos.StartedAt != nil {
-		// 5 s margin for clock skew with the service.
-		at := st.pos.StartedAt.Add(-5 * time.Second)
+	if st.pos.ServerStartedAt != nil {
+		at := st.pos.ServerStartedAt.Add(-anchorMargin)
 		return types.StartingPosition{Type: types.ShardIteratorTypeAtTimestamp, Timestamp: &at}
 	}
 	return types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}
@@ -479,4 +540,41 @@ func expiredError(shardID, seq string, err error) error {
 		Fix: "check that streamName points to the stream the pipeline was reading; " + resetFix,
 		Err: err,
 	}
+}
+
+// resumeGapError is the error for a subscription that started AT a record's
+// sequence number and did not deliver that record first. Kinesis no longer has
+// it: it expired, and records after it may have expired too. Whether Kinesis
+// rejects such a start or serves from the oldest record it still has is not
+// relied on.
+func resumeGapError(shardID, want, got string) error {
+	detail := fmt.Sprintf("shard %s: the subscription that resumes at sequence number %s did not deliver that record first", shardID, want)
+	if got != "" {
+		detail += fmt.Sprintf(" (it delivered %s)", got)
+	} else {
+		detail += " (the shard ended without it)"
+	}
+	return &PositionError{
+		Code:       CodePositionExpired,
+		ConfigPath: configPathStream,
+		Detail: detail + "; the record is no longer in the stream, probably older than the stream's retention period, " +
+			"so records written after it may have expired before they were read and continuity cannot be shown",
+		Fix: "check that streamName points to the stream the pipeline was reading; if a shard had no new record for longer " +
+			"than the retention period this also happens without a loss; " + resetFix,
+	}
+}
+
+// verifyResume checks the first record a subscription delivered when it started
+// AT the sequence number want.
+//
+// Invariant 3 (at-least-once): records are read past a resume point only when
+// the record at the resume point is still in the shard. Kinesis trims the
+// oldest records first, so when that record is there, every record after it is
+// there too and nothing was skipped.
+func verifyResume(shardID, want, got string) error {
+	// guard: resume-record-continuity tests=TestListenShard_ResumeRecord|TestSource_ResumeDetectsClampedSequenceNumber|TestSource_RenewalDetectsClampedSequenceNumber
+	if got != want {
+		return resumeGapError(shardID, want, got)
+	}
+	return nil
 }

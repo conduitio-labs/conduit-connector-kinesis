@@ -17,6 +17,10 @@ package source
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
+	"github.com/conduitio-labs/conduit-connector-kinesis/common"
 	"github.com/matryer/is"
 	"gopkg.in/tomb.v2"
 )
@@ -55,6 +60,13 @@ func eventOf(seqs ...string) types.SubscribeToShardEventStream {
 // connector.
 func startListener(t *testing.T, state position) (*Source, *fakeEvents) {
 	t.Helper()
+	return startListenerAt(t, state, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon})
+}
+
+// startListenerAt is startListener with the position the subscription started
+// at.
+func startListenerAt(t *testing.T, state position, start types.StartingPosition) (*Source, *fakeEvents) {
+	t.Helper()
 	s := newSource()
 	s.state = resumeState{pos: state}
 	s.trk = newTracker(state)
@@ -65,7 +77,7 @@ func startListener(t *testing.T, state position) (*Source, *fakeEvents) {
 		es.Reader = feed
 	})
 	s.tomb.Go(func() error {
-		return s.listenShard(ctx, "s-0", stream, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon})
+		return s.listenShard(ctx, "s-0", stream, start)
 	})
 	t.Cleanup(func() {
 		s.tomb.Kill(nil)
@@ -123,4 +135,125 @@ func TestRead_SurfacesListenerError(t *testing.T) {
 	is.True(err != nil)
 	is.True(strings.Contains(err.Error(), "shard listener failed"))
 	is.True(!errors.Is(err, context.DeadlineExceeded))
+}
+
+func childShardsEvent() types.SubscribeToShardEventStream {
+	ev := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
+	ev.Value.ChildShards = []types.ChildShard{{ShardId: aws.String("s-1"), ParentShards: []string{"s-0"}}}
+	return ev
+}
+
+// A resume starts AT the saved record. When Kinesis delivers it first, nothing
+// between it and the next record can have expired; the record itself was
+// delivered before and is dropped.
+func TestListenShard_ResumeRecordVerified(t *testing.T) {
+	is := is.New(t)
+	saved := newPosition()
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100"}
+	s, feed := startListenerAt(t, saved, atRecord("100"))
+
+	empty := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
+	empty.Value.ContinuationSequenceNumber = aws.String("100")
+	feed.ch <- empty // an event without records proves nothing yet
+	feed.ch <- eventOf("100", "101")
+	got, err := readWithin(t, s)
+	is.NoErr(err)
+	is.Equal(got, "d-101")
+}
+
+// A resume whose first record is not the saved one means Kinesis started
+// somewhere else, for instance at the oldest record it still has after the
+// saved one expired. Records in between may be gone: fail closed instead of
+// delivering record 250.
+func TestListenShard_ResumeRecordClamped(t *testing.T) {
+	is := is.New(t)
+	saved := newPosition()
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100"}
+	s, feed := startListenerAt(t, saved, atRecord("100"))
+
+	feed.ch <- eventOf("250", "251")
+	_, err := readWithin(t, s)
+	is.Equal(errCode(err), CodePositionExpired)
+}
+
+// A closed shard that ends without the resume record: the record and possibly
+// those after it expired. The shard must not be marked drained.
+func TestListenShard_ResumeRecordMissingAtShardEnd(t *testing.T) {
+	is := is.New(t)
+	saved := newPosition()
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100"}
+	s, feed := startListenerAt(t, saved, atRecord("100"))
+	s.client = fakeKinesis(t, nil)
+
+	feed.ch <- childShardsEvent()
+	_, err := readWithin(t, s)
+	is.Equal(errCode(err), CodePositionExpired)
+}
+
+// fakeKinesis is a Kinesis client backed by a test server that answers the
+// JSON operations the source uses outside of subscriptions. GetRecords returns
+// records (sequence numbers) and then the end of a closed shard.
+func fakeKinesis(t *testing.T, records []string) *kinesis.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		switch target := r.Header.Get("X-Amz-Target"); {
+		case strings.HasSuffix(target, ".GetShardIterator"):
+			_, _ = io.WriteString(w, `{"ShardIterator":"it-1"}`)
+		case strings.HasSuffix(target, ".GetRecords"):
+			var recs []string
+			for _, seq := range records {
+				recs = append(recs, fmt.Sprintf(`{"SequenceNumber":%q,"PartitionKey":"k","Data":"ZA=="}`, seq))
+			}
+			_, _ = io.WriteString(w, `{"Records":[`+strings.Join(recs, ",")+`],"MillisBehindLatest":0}`)
+		case strings.HasSuffix(target, ".ListShards"):
+			_, _ = io.WriteString(w, `{"Shards":[]}`)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"__type":"InvalidArgumentException","message":"unexpected `+target+`"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client, err := common.NewClient(context.Background(), srv.Client(), common.Config{
+		AWSRegion:          "us-east-1",
+		AWSAccessKeyID:     "accesskeymock",
+		AWSSecretAccessKey: "accesssecretmock",
+		AWSURL:             srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// A subscription that resumed AT a record ended without delivering anything,
+// and the shard turns out to be closed with nothing at or after that record:
+// the record expired, and possibly records after it. Marking the shard drained
+// would read on with its children and lose them.
+func TestOnStreamEnded_ResumeRecordMissingFromClosedShard(t *testing.T) {
+	is := is.New(t)
+	s := newSource()
+	s.tomb = &tomb.Tomb{}
+	s.trk = newTracker(newPosition())
+	s.client = fakeKinesis(t, nil)
+	stream := kinesis.NewSubscribeToShardEventStream(func(es *kinesis.SubscribeToShardEventStream) {
+		es.Reader = &fakeEvents{ch: make(chan types.SubscribeToShardEventStream)}
+	})
+	notStopped := func() bool { return false }
+
+	finished, err := s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, notStopped)
+	is.True(finished)
+	is.Equal(errCode(err), CodePositionExpired)
+
+	// Once the resume record was seen, the same check from AFTER it finds a
+	// drained shard: that is the normal end of a closed shard.
+	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "", 0, notStopped)
+	is.True(finished)
+	is.NoErr(err)
+
+	// A record found at the resume point is checked by the next subscription.
+	s.client = fakeKinesis(t, []string{"100"})
+	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, notStopped)
+	is.True(!finished)
+	is.NoErr(err)
 }
