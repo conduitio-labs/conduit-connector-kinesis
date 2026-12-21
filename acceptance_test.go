@@ -77,7 +77,7 @@ func acceptanceClient(is *is.I, cfg map[string]string) (*kinesis.Client, func())
 		AWSAccessKeyID:     cfg["aws.accessKeyId"],
 		AWSSecretAccessKey: cfg["aws.secretAccessKey"],
 		AWSRegion:          cfg["aws.region"],
-		AWSURL:             "http://localhost:4566",
+		AWSURL:             testutils.LocalstackURL(),
 	})
 	is.NoErr(err)
 

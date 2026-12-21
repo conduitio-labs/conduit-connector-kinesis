@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
@@ -68,7 +69,7 @@ func NewTestClient(ctx context.Context, is *is.I) *kinesis.Client {
 		AWSRegion:          "us-east-1",
 		AWSAccessKeyID:     "accesskeymock",
 		AWSSecretAccessKey: "accesssecretmock",
-		AWSURL:             "http://localhost:4566",
+		AWSURL:             LocalstackURL(),
 	})
 	is.NoErr(err)
 
@@ -131,7 +132,46 @@ func GetTestConfig(streamName string) map[string]string {
 		"aws.region":          "us-east-1",
 		"aws.accessKeyId":     "accesskeymock",
 		"aws.secretAccessKey": "accesssecretmock",
-		"aws.url":             "http://localhost:4566",
+		"aws.url":             LocalstackURL(),
 		"streamName":          streamName,
 	}
+}
+
+// LocalstackURL returns the URL of the localstack instance used by the tests.
+// It defaults to http://localhost:4566 and can be overridden with the
+// KINESIS_TEST_URL environment variable (useful when that port is taken).
+func LocalstackURL() string {
+	if u := os.Getenv("KINESIS_TEST_URL"); u != "" {
+		return u
+	}
+	return "http://localhost:4566"
+}
+
+// PutRecords writes the records "rec-NNNN" for NNNN in [from, to).
+func PutRecords(ctx context.Context, is *is.I, client *kinesis.Client, streamName string, from, to int) {
+	for i := from; i < to; i++ {
+		_, err := client.PutRecord(ctx, &kinesis.PutRecordInput{
+			StreamName:   aws.String(streamName),
+			PartitionKey: aws.String("pk"),
+			Data:         []byte(fmt.Sprintf("rec-%04d", i)),
+		})
+		is.NoErr(err)
+	}
+}
+
+// ConsumerCount returns the number of live enhanced fan-out consumers of the stream.
+func ConsumerCount(ctx context.Context, is *is.I, client *kinesis.Client, streamName string) int {
+	desc, err := client.DescribeStream(ctx, &kinesis.DescribeStreamInput{StreamName: aws.String(streamName)})
+	is.NoErr(err)
+	out, err := client.ListStreamConsumers(ctx, &kinesis.ListStreamConsumersInput{
+		StreamARN: desc.StreamDescription.StreamARN,
+	})
+	is.NoErr(err)
+	n := 0
+	for _, c := range out.Consumers {
+		if c.ConsumerStatus != types.ConsumerStatusDeleting {
+			n++
+		}
+	}
+	return n
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	testutils "github.com/conduitio-labs/conduit-connector-kinesis/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
@@ -123,7 +124,7 @@ func configureDest(d sdk.Destination, streamName string) *Config {
 	cfg.AWSRegion = "us-east-1"
 	cfg.AWSAccessKeyID = "accesskeymock"
 	cfg.AWSSecretAccessKey = "accesssecretmock"
-	cfg.AWSURL = "http://localhost:4566"
+	cfg.AWSURL = testutils.LocalstackURL()
 	cfg.StreamName = streamName
 
 	return cfg

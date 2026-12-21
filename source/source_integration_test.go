@@ -1,0 +1,136 @@
+// Copyright © 2024 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package source
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/kinesis"
+	testutils "github.com/conduitio-labs/conduit-connector-kinesis/test"
+	"github.com/matryer/is"
+	"go.uber.org/goleak"
+)
+
+// These tests need the localstack from test/docker-compose.yml (see
+// KINESIS_TEST_URL in test/utils.go).
+
+func newTestSource(streamName string) *Source {
+	src := newSource()
+	src.config.AWSRegion = "us-east-1"
+	src.config.AWSAccessKeyID = "accesskeymock"
+	src.config.AWSSecretAccessKey = "accesssecretmock"
+	src.config.AWSURL = testutils.LocalstackURL()
+	src.config.StreamName = streamName
+	return src
+}
+
+func TestSource_TeardownWithoutOpen(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	src := newTestSource("unused")
+	if err := src.Teardown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// If Open fails after the consumer was registered, Teardown still has to
+// deregister it, otherwise it stays in AWS (and counts against the stream's
+// limit of 20 consumers).
+func TestSource_TeardownAfterFailedOpenDeregistersConsumer(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	is := is.New(t)
+	ctx := context.Background()
+
+	streamName, cleanup := testutils.SetupTestStream(ctx, is)
+	defer cleanup()
+	client := testutils.NewTestClient(ctx, is)
+
+	openCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	raw := newTestSource(streamName)
+	base := &http.Transport{}
+	// cancel the Open ctx when Open starts waiting for the consumer
+	raw.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.Header.Get("X-Amz-Target"), "DescribeStreamConsumer") {
+			cancel()
+		}
+		return base.RoundTrip(r)
+	})}
+
+	err := raw.Open(openCtx, nil)
+	is.True(err != nil)
+	is.Equal(testutils.ConsumerCount(ctx, is, client, streamName), 1)
+
+	is.NoErr(raw.Teardown(ctx))
+	base.CloseIdleConnections()
+	is.Equal(testutils.ConsumerCount(ctx, is, client, streamName), 0)
+}
+
+// Renewing the subscriptions must not skip records written in between.
+func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	is := is.New(t)
+	ctx := context.Background()
+
+	streamName, cleanup := testutils.SetupTestStream(ctx, is)
+	defer cleanup()
+	client := testutils.NewTestClient(ctx, is)
+
+	raw := newTestSource(streamName)
+	raw.config.StartFromLatest = true
+	raw.resubscribeInterval = time.Second
+	is.NoErr(raw.Open(ctx, nil))
+	defer func() { is.NoErr(raw.Teardown(ctx)) }()
+
+	const total = 40
+	go func() {
+		for i := 0; i < total; i++ {
+			_, _ = client.PutRecord(ctx, &kinesis.PutRecordInput{
+				StreamName:   aws.String(streamName),
+				PartitionKey: aws.String("pk"),
+				Data:         []byte(fmt.Sprintf("rec-%04d", i)),
+			})
+			time.Sleep(150 * time.Millisecond)
+		}
+	}()
+
+	seen := map[string]int{}
+	readCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	for len(seen) < total {
+		rec, err := raw.Read(readCtx)
+		if err != nil {
+			t.Logf("read stopped: %v", err)
+			break
+		}
+		seen[string(rec.Payload.After.Bytes())]++
+	}
+	for i := 0; i < total; i++ {
+		key := fmt.Sprintf("rec-%04d", i)
+		if seen[key] != 1 {
+			t.Errorf("record %s delivered %d times, want 1", key, seen[key])
+		}
+	}
+}
