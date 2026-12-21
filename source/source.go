@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 	"github.com/conduitio-labs/conduit-connector-kinesis/common"
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -81,6 +82,12 @@ type Source struct {
 	started map[string]bool
 	// drained is the set of closed shards whose records were all read.
 	drained map[string]bool
+
+	// firstRun is true when Conduit called LifecycleOnCreated on this
+	// instance: the connector had never been started before (Conduit calls it
+	// only while the connector has no last active config, which it persists
+	// before Open). Written by LifecycleOnCreated before Open.
+	firstRun bool
 
 	// state is what Open resumed from. It is written by Open before the
 	// listeners start and only read afterwards.
@@ -146,6 +153,19 @@ func newSource() *Source {
 		started:      map[string]bool{},
 		drained:      map[string]bool{},
 	}
+}
+
+// LifecycleOnCreated records that this is the first run of the connector.
+//
+// Conduit calls it after Configure and before Open, only when the connector
+// has no last active config (pkg/connector/source.go, Open: triggerLifecycleEvent
+// is called with LastActiveConfig.Settings, nil for a new connector) and
+// persists that config as soon as the hook returns. Open then knows, with no
+// saved position, whether nothing has run yet (start at the tip is safe) or
+// the pipeline has run without acknowledging a record (it is not).
+func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
+	s.firstRun = true
+	return nil
 }
 
 func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
@@ -383,6 +403,21 @@ func toItems(kinRecords []types.Record, streamName, shardID string) []bufferItem
 	return items
 }
 
+// savedSequence is the sequence number the position Open resumed from holds for
+// the shard, nil when it has none (a shard that is new, or has delivered
+// nothing).
+func (s *Source) savedSequence(shardID string) (*big.Int, error) {
+	sp, ok := s.state.pos.Shards[shardID]
+	if !ok || sp.SequenceNumber == "" {
+		return nil, nil //nolint:nilnil // nil means "nothing delivered yet"
+	}
+	n, err := parseSequenceNumber(sp.SequenceNumber)
+	if err != nil {
+		return nil, fmt.Errorf("shard %s: saved position: %w", shardID, err)
+	}
+	return n, nil
+}
+
 // newItems drops the items whose sequence number is not above *last (records
 // that were already handed to the buffer; Kinesis does not send these, but a
 // repeat must not reach Read, which refuses a shard that goes backwards) and
@@ -443,7 +478,15 @@ func (s *Source) listenShard(
 	// lastDelivered is the sequence number of the last record handed to the
 	// buffer (nil before the first). Records of a shard are in increasing
 	// order, so anything at or below it was delivered already.
-	var lastDelivered *big.Int
+	//
+	// It starts at the saved sequence number of the shard: AFTER_SEQUENCE_NUMBER
+	// may send that record again (localstack does), and a repeat of a record
+	// the saved position already covers must be dropped here, not reach Read,
+	// which refuses a shard that goes backwards (kinesis.position_regression).
+	lastDelivered, err := s.savedSequence(shardID)
+	if err != nil {
+		return err
+	}
 
 	refresh := time.NewTimer(s.resubscribeInterval)
 	defer refresh.Stop()
@@ -719,7 +762,7 @@ func (s *Source) resolveOpenPosition(ctx context.Context, position opencdc.Posit
 		return fmt.Errorf("error retrieving kinesis shards: %w", err)
 	}
 
-	st, err := resolvePosition(listing, position, s.config.StartFromLatest, time.Now())
+	st, err := resolvePosition(listing, position, s.config.StartFromLatest, s.firstRun, time.Now())
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@
 package source
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -102,20 +103,40 @@ func TestResolvePosition(t *testing.T) {
 
 	t.Run("no position", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("s-0", "s-1"), nil, false, now)
+		st, err := resolvePosition(shardsOf("s-0", "s-1"), nil, false, true, now)
 		is.NoErr(err)
 		is.True(st.fresh)
 		is.True(st.pos.StartedAt == nil)
 	})
 	t.Run("no position, from latest records when it started", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("s-0"), nil, true, now)
+		st, err := resolvePosition(shardsOf("s-0"), nil, true, true, now)
 		is.NoErr(err)
 		is.Equal(*st.pos.StartedAt, now)
 	})
+	t.Run("no position, from latest, connector has run before: refused", func(t *testing.T) {
+		is := is.New(t)
+		_, err := resolvePosition(shardsOf("s-0"), nil, true, false, now)
+		is.Equal(errCode(err), CodeStartPositionLost)
+		var pe *PositionError
+		is.True(errors.As(err, &pe))
+		is.Equal(pe.ConfigPath, "startFromLatest")
+		is.True(strings.Contains(pe.Fix, "startFromLatest to false"))
+	})
+	t.Run("empty position counts as no position", func(t *testing.T) {
+		is := is.New(t)
+		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position{}, true, false, now)
+		is.Equal(errCode(err), CodeStartPositionLost)
+	})
+	t.Run("no position, from the trim horizon, connector has run before: re-reads", func(t *testing.T) {
+		is := is.New(t)
+		st, err := resolvePosition(shardsOf("s-0"), nil, false, false, now)
+		is.NoErr(err)
+		is.True(st.fresh)
+	})
 	t.Run("v0.2.2 position, one shard: migrated", func(t *testing.T) {
 		is := is.New(t)
-		st, err := resolvePosition(shardsOf("shardId-000000000000"), legacy, false, now)
+		st, err := resolvePosition(shardsOf("shardId-000000000000"), legacy, false, true, now)
 		is.NoErr(err)
 		is.Equal(st.pos.Shards["shardId-000000000000"].SequenceNumber,
 			"49681356009723455645921979218468789677022021613959249922")
@@ -123,7 +144,7 @@ func TestResolvePosition(t *testing.T) {
 	})
 	t.Run("v0.2.2 position, several shards: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now)
 		is.Equal(errCode(err), CodeLegacyPositionAmbiguous)
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -133,24 +154,24 @@ func TestResolvePosition(t *testing.T) {
 	t.Run("v0.2.2 position, stream with a closed parent: refused", func(t *testing.T) {
 		is := is.New(t)
 		// one open shard plus its closed parent is still two shards
-		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000000", "shardId-000000000001"), legacy, false, true, now)
 		is.Equal(errCode(err), CodeLegacyPositionAmbiguous)
 	})
 	t.Run("v0.2.2 position, other shard: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("shardId-000000000007"), legacy, false, now)
+		_, err := resolvePosition(shardsOf("shardId-000000000007"), legacy, false, true, now)
 		is.Equal(errCode(err), CodeLegacyPositionShardMismatch)
 	})
 	t.Run("shard gone from the stream, not drained: refused", func(t *testing.T) {
 		is := is.New(t)
 		_, err := resolvePosition(shardsOf("s-1"),
-			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5"},"s-1":{"sequenceNumber":"7"}}}`), false, now)
+			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5"},"s-1":{"sequenceNumber":"7"}}}`), false, true, now)
 		is.Equal(errCode(err), CodeShardMissing)
 	})
 	t.Run("drained shard gone from the stream: pruned", func(t *testing.T) {
 		is := is.New(t)
 		st, err := resolvePosition(shardsOf("s-1"),
-			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5","done":true},"s-1":{"sequenceNumber":"7"}}}`), false, now)
+			opencdc.Position(`{"version":1,"shards":{"s-0":{"sequenceNumber":"5","done":true},"s-1":{"sequenceNumber":"7"}}}`), false, true, now)
 		is.NoErr(err)
 		_, kept := st.pos.Shards["s-0"]
 		is.True(!kept)
@@ -158,7 +179,7 @@ func TestResolvePosition(t *testing.T) {
 	})
 	t.Run("unknown version: refused", func(t *testing.T) {
 		is := is.New(t)
-		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position(`{"version":9,"shards":{}}`), false, now)
+		_, err := resolvePosition(shardsOf("s-0"), opencdc.Position(`{"version":9,"shards":{}}`), false, true, now)
 		is.Equal(errCode(err), CodePositionVersionUnsupported)
 	})
 }
@@ -382,7 +403,7 @@ func TestResumeProperty(t *testing.T) {
 			return
 		}
 		cut := rapid.IntRange(0, len(order)-1).Draw(t, "cut")
-		st, err := resolvePosition(shardsOf(ids...), positions[cut], false, time.Now())
+		st, err := resolvePosition(shardsOf(ids...), positions[cut], false, true, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,5 +499,48 @@ func TestNewItems(t *testing.T) {
 	is.Equal(repeated, 1)
 
 	_, _, err = newItems(items("abc"), &last)
+	is.True(err != nil)
+}
+
+// v022Parsed is the shape connector v0.2.2 parses.
+type v022Parsed struct {
+	SequenceNumber string `json:"sequenceNumber"`
+	ShardID        string `json:"shardId"`
+}
+
+// v022ParsePosition is the position parsing of connector v0.2.2, copied from
+// the tag (source/source.go, parsePosition and kinesisPosition).
+func v022ParsePosition(pos opencdc.Position) (v022Parsed, error) {
+	var kinPos v022Parsed
+	err := json.Unmarshal(pos, &kinPos)
+	if err != nil {
+		return kinPos, fmt.Errorf("failed to parse sdk position: %w", err)
+	}
+	return kinPos, nil
+}
+
+// Downgrading to 0.2.x must fail on the client when it reads a 0.3.0 position,
+// not depend on the service rejecting an empty sequence number.
+func TestPosition_V022CannotParseV1Position(t *testing.T) {
+	is := is.New(t)
+
+	// sanity: v0.2.2 reads its own position
+	got, err := v022ParsePosition(v022Position(t))
+	is.NoErr(err)
+	is.True(got.SequenceNumber != "")
+
+	tr := newTracker(newPosition())
+	is.NoErr(tr.advance("s-0", "5"))
+	enc := tr.encode()
+	_, err = v022ParsePosition(enc)
+	is.True(err != nil)
+
+	// and 0.3.0 still reads it
+	d, err := decodePosition(enc)
+	is.NoErr(err)
+	is.Equal(d.pos.Shards["s-0"].SequenceNumber, "5")
+
+	// every encoding path carries the guard, an empty position included
+	_, err = v022ParsePosition(newPosition().encode())
 	is.True(err != nil)
 }

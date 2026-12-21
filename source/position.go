@@ -58,6 +58,13 @@ const configPathStream = "streamName"
 
 const positionVersion = 1
 
+// downgradeGuard is written to every v0.3.0 position under the key
+// "sequenceNumber", which 0.2.x reads as a string. A number cannot be decoded
+// into a string, so 0.2.x fails to parse a 0.3.0 position on the client
+// instead of sending an empty AFTER_SEQUENCE_NUMBER and relying on the service
+// to reject it. 0.3.0 never reads the value back.
+const downgradeGuard = 0
+
 // Error codes. They are part of the connector's contract: pipelines and
 // agents match on them.
 const (
@@ -81,6 +88,9 @@ const (
 	// CodePositionRegression: a record arrived that is not after the last
 	// record of its shard.
 	CodePositionRegression = "kinesis.position_regression"
+	// CodeStartPositionLost: the pipeline has run before, nothing was
+	// acknowledged, and startFromLatest would start at the tip again.
+	CodeStartPositionLost = "kinesis.start_position_lost"
 )
 
 // PositionError is a user-facing error with a stable code, the configuration
@@ -130,13 +140,16 @@ type shardPosition struct {
 
 // position is the decoded version 1 position.
 type position struct {
+	// DowngradeGuard is always downgradeGuard; see there.
+	DowngradeGuard int `json:"sequenceNumber"`
+
 	Version   int                      `json:"version"`
 	StartedAt *time.Time               `json:"startedAt,omitempty"`
 	Shards    map[string]shardPosition `json:"shards"`
 }
 
 func newPosition() position {
-	return position{Version: positionVersion, Shards: map[string]shardPosition{}}
+	return position{DowngradeGuard: downgradeGuard, Version: positionVersion, Shards: map[string]shardPosition{}}
 }
 
 // encode returns the wire form. encoding/json sorts map keys, so equal
@@ -151,7 +164,7 @@ func (p position) encode() opencdc.Position {
 }
 
 func (p position) clone() position {
-	c := position{Version: p.Version, Shards: make(map[string]shardPosition, len(p.Shards))}
+	c := position{DowngradeGuard: downgradeGuard, Version: p.Version, Shards: make(map[string]shardPosition, len(p.Shards))}
 	if p.StartedAt != nil {
 		t := *p.StartedAt
 		c.StartedAt = &t
@@ -186,7 +199,7 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 		Version        *int                     `json:"version"`
 		StartedAt      *time.Time               `json:"startedAt"`
 		Shards         map[string]shardPosition `json:"shards"`
-		SequenceNumber string                   `json:"sequenceNumber"`
+		SequenceNumber json.RawMessage          `json:"sequenceNumber"`
 		ShardID        string                   `json:"shardId"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
@@ -194,8 +207,9 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 	}
 
 	if w.Version == nil {
-		if w.SequenceNumber != "" && w.ShardID != "" && w.Shards == nil {
-			return decoded{legacy: &legacyPosition{SequenceNumber: w.SequenceNumber, ShardID: w.ShardID}}, nil
+		var legacySeq string
+		if err := json.Unmarshal(w.SequenceNumber, &legacySeq); err == nil && legacySeq != "" && w.ShardID != "" && w.Shards == nil {
+			return decoded{legacy: &legacyPosition{SequenceNumber: legacySeq, ShardID: w.ShardID}}, nil
 		}
 		return decoded{}, invalidPosition("the saved position has no version and is not a 0.2.x position", nil)
 	}
@@ -208,7 +222,7 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 		}
 	}
 
-	p := position{Version: positionVersion, StartedAt: w.StartedAt, Shards: w.Shards}
+	p := position{DowngradeGuard: downgradeGuard, Version: positionVersion, StartedAt: w.StartedAt, Shards: w.Shards}
 	if p.Shards == nil {
 		p.Shards = map[string]shardPosition{}
 	}
@@ -307,8 +321,24 @@ type resumeState struct {
 // There is no case in which an unreadable or unverifiable position is
 // replaced by LATEST or TRIM_HORIZON: that could skip or silently re-read
 // records.
-func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest bool, now time.Time) (resumeState, error) {
-	if raw == nil {
+func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest, firstRun bool, now time.Time) (resumeState, error) {
+	if len(raw) == 0 {
+		// Invariant 3: no saved position on a pipeline that has run before
+		// means nothing was acknowledged (Conduit stores a position only
+		// when it acks), so where the first run started is unknown. LATEST
+		// would skip the records read and not acknowledged, and the ones
+		// written while the pipeline was down. Fail closed.
+		if startFromLatest && !firstRun {
+			return resumeState{}, &PositionError{
+				Code:       CodeStartPositionLost,
+				ConfigPath: "startFromLatest",
+				Detail: "the pipeline has run before but no record was acknowledged, so there is no saved position " +
+					"and the point it started from is unknown; starting at the tip again could skip records",
+				Fix: "set startFromLatest to false to re-read the stream from the oldest retained record " +
+					"(records already delivered are delivered again), or reset the pipeline to start at the tip " +
+					"and accept that records written since it first started are not read",
+			}
+		}
 		p := newPosition()
 		if startFromLatest {
 			t := now
