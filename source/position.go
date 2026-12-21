@@ -335,7 +335,7 @@ func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLates
 				Detail: "the pipeline has run before but no record was acknowledged, so there is no saved position " +
 					"and the point it started from is unknown; starting at the tip again could skip records",
 				Fix: "set startFromLatest to false to re-read the stream from the oldest retained record " +
-					"(records already delivered are delivered again), or reset the pipeline to start at the tip " +
+					"(records already delivered are delivered again), or recreate the source connector to start at the tip " +
 					"and accept that records written since it first started are not read",
 			}
 		}
