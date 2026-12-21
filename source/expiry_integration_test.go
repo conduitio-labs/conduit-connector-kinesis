@@ -112,6 +112,14 @@ func (c *clampingTransport) waitCont(t *testing.T, shard string, n int) {
 	t.Fatalf("shard %s: no %d events with the continuation number", shard, n)
 }
 
+// startsOf returns the starting position type of every SubscribeToShard
+// request of shard so far, in order.
+func (c *clampingTransport) startsOf(shard string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.starts[shard]...)
+}
+
 func (c *clampingTransport) lastStart(shard string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
