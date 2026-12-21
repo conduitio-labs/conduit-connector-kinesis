@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -67,6 +68,13 @@ func startListener(t *testing.T, state position) (*Source, *fakeEvents) {
 // at.
 func startListenerAt(t *testing.T, state position, start types.StartingPosition) (*Source, *fakeEvents) {
 	t.Helper()
+	return startListenerSub(t, state, start, nil)
+}
+
+// startListenerSub is startListenerAt with the AWS time the subscription
+// started at.
+func startListenerSub(t *testing.T, state position, start types.StartingPosition, subAt *time.Time) (*Source, *fakeEvents) {
+	t.Helper()
 	s := newSource()
 	s.state = resumeState{pos: state}
 	s.trk = newTracker(state)
@@ -77,7 +85,7 @@ func startListenerAt(t *testing.T, state position, start types.StartingPosition)
 		es.Reader = feed
 	})
 	s.tomb.Go(func() error {
-		return s.listenShard(ctx, "s-0", stream, start)
+		return s.listenShard(ctx, "s-0", stream, start, subAt)
 	})
 	t.Cleanup(func() {
 		s.tomb.Kill(nil)
@@ -241,19 +249,102 @@ func TestOnStreamEnded_ResumeRecordMissingFromClosedShard(t *testing.T) {
 	})
 	notStopped := func() bool { return false }
 
-	finished, err := s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, notStopped)
+	finished, err := s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, nil, notStopped)
 	is.True(finished)
 	is.Equal(errCode(err), CodePositionExpired)
 
 	// Once the resume record was seen, the same check from AFTER it finds a
 	// drained shard: that is the normal end of a closed shard.
-	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "", 0, notStopped)
+	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "", 0, nil, notStopped)
 	is.True(finished)
 	is.NoErr(err)
 
 	// A record found at the resume point is checked by the next subscription.
 	s.client = fakeKinesis(t, []string{"100"})
-	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, notStopped)
+	finished, err = s.onStreamEnded(context.Background(), "s-0", stream, atRecord("100"), "100", 0, nil, notStopped)
 	is.True(!finished)
 	is.NoErr(err)
+}
+
+// emptyEvent is an event without records with a continuation number and
+// MillisBehindLatest (nil when mbl is negative).
+func emptyEvent(cont string, mbl int64) types.SubscribeToShardEventStream {
+	ev := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
+	ev.Value.ContinuationSequenceNumber = aws.String(cont)
+	if mbl >= 0 {
+		ev.Value.MillisBehindLatest = aws.Int64(mbl)
+	}
+	return ev
+}
+
+// drainBuffer lets Read take what the listener queued that is not a record (a
+// continuation number), then returns once Read has nothing left.
+func drainBuffer(t *testing.T, s *Source) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if rec, err := s.Read(ctx); err == nil {
+		t.Fatalf("unexpected record %q", rec.Payload.After.Bytes())
+	}
+}
+
+// An event without records that Kinesis sent while caught up with the shard
+// reaches the position as the shard's continuation number, with the time the
+// subscription started. Events that are behind, have no MillisBehindLatest or
+// a number behind the last record do not.
+func TestListenShard_ContinuationOnlyWhenCaughtUp(t *testing.T) {
+	is := is.New(t)
+	subAt := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	s, feed := startListenerSub(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt)
+
+	feed.ch <- eventOf("100")
+	got, err := readWithin(t, s)
+	is.NoErr(err)
+	is.Equal(got, "d-100")
+
+	feed.ch <- emptyEvent("120", 3000) // behind the tip
+	feed.ch <- emptyEvent("130", -1)   // no MillisBehindLatest
+	feed.ch <- emptyEvent("90", 0)     // behind the last record
+	drainBuffer(t, s)
+	is.Equal(s.trk.pos.Shards["s-0"].Continuation, "")
+
+	feed.ch <- emptyEvent("150", 0)
+	drainBuffer(t, s)
+	is.Equal(s.trk.pos.Shards["s-0"].Continuation, "150")
+	is.Equal(*s.trk.pos.Shards["s-0"].VerifiedAt, subAt)
+}
+
+// Without the subscription's time a continuation number cannot be checked
+// against the retention period on a restart, so it is not saved.
+func TestListenShard_ContinuationNeedsSubscriptionTime(t *testing.T) {
+	is := is.New(t)
+	s, feed := startListener(t, newPosition())
+
+	feed.ch <- eventOf("100")
+	_, err := readWithin(t, s)
+	is.NoErr(err)
+	feed.ch <- emptyEvent("150", 0)
+	drainBuffer(t, s)
+	is.Equal(s.trk.pos.Shards["s-0"].Continuation, "")
+}
+
+func TestCaughtUp(t *testing.T) {
+	is := is.New(t)
+	ev := func(cont string, mbl *int64, recs ...string) types.SubscribeToShardEvent {
+		e := types.SubscribeToShardEvent{ContinuationSequenceNumber: aws.String(cont), MillisBehindLatest: mbl}
+		for _, r := range recs {
+			e.Records = append(e.Records, types.Record{SequenceNumber: aws.String(r)})
+		}
+		return e
+	}
+	last := big.NewInt(100)
+	is.True(caughtUp(ev("150", aws.Int64(0)), "", last))
+	is.True(caughtUp(ev("100", aws.Int64(0)), "", last))
+	is.True(caughtUp(ev("150", aws.Int64(0)), "", nil))
+	is.True(!caughtUp(ev("150", aws.Int64(1)), "", last))        // behind
+	is.True(!caughtUp(ev("150", nil), "", last))                 // unknown
+	is.True(!caughtUp(ev("150", aws.Int64(0), "101"), "", last)) // has records
+	is.True(!caughtUp(ev("150", aws.Int64(0)), "100", last))     // resume record not verified yet
+	is.True(!caughtUp(ev("99", aws.Int64(0)), "", last))         // behind the last record
+	is.True(!caughtUp(ev("0", aws.Int64(0)), "", nil))           // localstack's "0"
 }

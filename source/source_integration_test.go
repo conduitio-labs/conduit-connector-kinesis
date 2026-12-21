@@ -42,6 +42,14 @@ func newTestSource(streamName string) *Source {
 	return src
 }
 
+// teardownQuietly tears a source down at the end of a test, also when an
+// assertion failed before the test did so itself; otherwise goleak reports the
+// subscriptions the source left open, and that report buries the failure.
+// Teardown can be called again: a source the test tore down has nothing left.
+func teardownQuietly(ctx context.Context, src *Source) {
+	_ = src.Teardown(ctx)
+}
+
 func TestSource_TeardownWithoutOpen(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	src := newTestSource("unused")
@@ -70,6 +78,7 @@ func TestSource_TeardownAfterFailedOpenDeregistersConsumer(t *testing.T) {
 	defer cancel()
 
 	raw := newTestSource(streamName)
+	defer teardownQuietly(ctx, raw)
 	base := &http.Transport{}
 	// cancel the Open ctx when Open starts waiting for the consumer
 	raw.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -99,6 +108,7 @@ func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 	client := testutils.NewTestClient(ctx, is)
 
 	raw := newTestSource(streamName)
+	defer teardownQuietly(ctx, raw)
 	raw.config.StartFromLatest = true
 	raw.resubscribeInterval = time.Second
 	is.NoErr(raw.LifecycleOnCreated(ctx, nil))

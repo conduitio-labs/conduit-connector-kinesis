@@ -54,6 +54,7 @@ func TestSource_StartFromLatestLifecycle(t *testing.T) {
 	time.Sleep(3 * time.Second)
 
 	first := newTestSource(streamName)
+	defer teardownQuietly(ctx, first)
 	first.config.StartFromLatest = true
 	is.NoErr(first.LifecycleOnCreated(ctx, nil))
 	is.NoErr(first.Open(ctx, nil))
@@ -68,6 +69,7 @@ func TestSource_StartFromLatestLifecycle(t *testing.T) {
 	// Conduit restarts the pipeline before anything was acked: its position
 	// is still nil, and LifecycleOnCreated is not called again.
 	restarted := newTestSource(streamName)
+	defer teardownQuietly(ctx, restarted)
 	restarted.config.StartFromLatest = true
 	err := restarted.Open(ctx, nil)
 	is.Equal(errCode(err), CodeStartPositionLost)
@@ -76,6 +78,7 @@ func TestSource_StartFromLatestLifecycle(t *testing.T) {
 
 	// startFromLatest=false is the way out the error offers
 	snapshot := newTestSource(streamName)
+	defer teardownQuietly(ctx, snapshot)
 	is.NoErr(snapshot.Open(ctx, nil))
 	got, _ = readPayload(ctx, is, snapshot)
 	is.Equal(got, "rec-0000")
@@ -85,6 +88,7 @@ func TestSource_StartFromLatestLifecycle(t *testing.T) {
 	// across records written while the pipeline was down.
 	testutils.PutRecords(ctx, is, client, streamName, 3, 4)
 	resumed := newTestSource(streamName)
+	defer teardownQuietly(ctx, resumed)
 	resumed.config.StartFromLatest = true
 	is.NoErr(resumed.Open(ctx, pos))
 	got, _ = readPayload(ctx, is, resumed)

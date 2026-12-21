@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 	"github.com/conduitio/conduit-commons/opencdc"
 )
@@ -33,15 +34,28 @@ import (
 // them, so a position has to say where every shard is. A position (version 1)
 // is a JSON document:
 //
-//	{"version":1,"serverStartedAt":"...","shards":{"shardId-0":{"sequenceNumber":"4968..."},"shardId-1":{"done":true}}}
+//	{"version":1,"serverStartedAt":"...","shards":{
+//	  "shardId-0":{"sequenceNumber":"4968...","verifiedAt":"..."},
+//	  "shardId-1":{"continuationSequenceNumber":"4968...","verifiedAt":"..."},
+//	  "shardId-2":{"done":true}}}
 //
 // "shards" maps a shard ID to the sequence number of the last record of that
 // shard that the source handed to Read, or marks the shard as drained
 // ("done": a closed shard whose records were all read). "serverStartedAt" is
 // set only when the pipeline first started from LATEST; it anchors the shards
-// that have no entry yet. It is AWS's clock, not the Conduit host's (see
-// startAnchor). Connector 0.3.0 wrote "startedAt" from the host clock instead;
-// that value is not trusted and is ignored (see startFor).
+// that have no entry yet. "serverHorizonAt" is set only when the pipeline first
+// started from the oldest record (startFromLatest false). Both are AWS's clock,
+// not the Conduit host's (see startAnchor). Connector 0.3.0 wrote "startedAt"
+// from the host clock instead; that value is not trusted and is ignored (see
+// startFor).
+//
+// Connector 0.3.1 added, per shard, "continuationSequenceNumber" and
+// "verifiedAt" (see shardPosition). They let a shard that has been idle for
+// longer than the stream's retention period resume after a restart: its last
+// record may have expired, and the continuation number from Kinesis says how
+// far the shard was read without one. Connector 0.3.0 ignores both, and refuses
+// (kinesis.position_invalid) an entry that has a continuation number and no
+// sequence number.
 //
 // The position attached to a record is the state after that record in the order
 // Read returned records (Source.Read is the only writer). The engine acks in
@@ -84,8 +98,10 @@ const (
 	// CodeShardMissing: the saved position has a shard that was not drained
 	// and the stream no longer has it.
 	CodeShardMissing = "kinesis.shard_missing"
-	// CodePositionExpired: Kinesis refuses the saved sequence number of a
-	// shard (for instance because it is past the stream's retention).
+	// CodePositionExpired: the point a shard resumes at may be past the
+	// stream's retention period: Kinesis refused its sequence number, did not
+	// deliver the resume record first, or the records a shard without a
+	// record to resume at has to read may be older than the retention period.
 	CodePositionExpired = "kinesis.position_expired"
 	// CodePositionRegression: a record arrived that is not after the last
 	// record of its shard.
@@ -94,9 +110,17 @@ const (
 	// acknowledged, and startFromLatest would start at the tip again.
 	CodeStartPositionLost = "kinesis.start_position_lost"
 	// CodeServerTimeUnavailable: a first start from LATEST needs the time of
-	// the Kinesis service to anchor the shards that have no record yet, and
-	// the service response had no usable Date header.
+	// the Kinesis service to anchor the shards that have no record yet, or a
+	// resume needs it to check a shard against the stream's retention period,
+	// and the service response had no usable Date header.
 	CodeServerTimeUnavailable = "kinesis.server_time_unavailable"
+	// CodeConsumerNotFound: Kinesis does not know the enhanced fan-out
+	// consumer the source registered (for instance, it was deregistered by
+	// someone else while the pipeline ran).
+	CodeConsumerNotFound = "kinesis.consumer_not_found"
+	// CodeResourceNotFound: Kinesis does not know the stream or shard a
+	// request named.
+	CodeResourceNotFound = "kinesis.resource_not_found"
 )
 
 // PositionError is a user-facing error with a stable code, the configuration
@@ -137,11 +161,24 @@ type legacyPosition struct {
 // shardPosition is the progress of one shard.
 type shardPosition struct {
 	// SequenceNumber is the sequence number of the last record of the shard
-	// that was returned by Read. Empty only for a done shard that never
-	// delivered a record.
+	// that was returned by Read. Empty for a shard that never delivered a
+	// record (done, or with only a continuation number).
 	SequenceNumber string `json:"sequenceNumber,omitempty"`
 	// Done is true when the shard is closed and all its records were read.
 	Done bool `json:"done,omitempty"`
+	// Continuation is the continuation sequence number of an event without
+	// records that Kinesis sent while the subscription was caught up with the
+	// shard (MillisBehindLatest 0), after the shard's last record reached
+	// Read: every record of the shard up to it was returned by Read. A resume
+	// starts AFTER it, when VerifiedAt shows that no record after it can have
+	// expired (see resolvePosition). Empty when unknown. Added in 0.3.1.
+	Continuation string `json:"continuationSequenceNumber,omitempty"`
+	// VerifiedAt is a time, by AWS's clock, at or before which no record of
+	// the shard after its resume point arrived, and no record of its child
+	// shards: the arrival time of its last record, or the time the
+	// subscription that sent the continuation number started. Nil when
+	// unknown. Added in 0.3.1.
+	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
 }
 
 // position is the decoded version 1 position.
@@ -152,7 +189,11 @@ type position struct {
 	Version int `json:"version"`
 	// ServerStartedAt is when the pipeline first started from LATEST, by the
 	// clock of the Kinesis service (see startAnchor). Nil otherwise.
-	ServerStartedAt *time.Time               `json:"serverStartedAt,omitempty"`
+	ServerStartedAt *time.Time `json:"serverStartedAt,omitempty"`
+	// ServerHorizonAt is when the pipeline first started from the oldest
+	// record (TRIM_HORIZON), by the clock of the Kinesis service. Nil
+	// otherwise, or when the response had no Date header. Added in 0.3.1.
+	ServerHorizonAt *time.Time               `json:"serverHorizonAt,omitempty"`
 	Shards          map[string]shardPosition `json:"shards"`
 }
 
@@ -173,14 +214,33 @@ func (p position) encode() opencdc.Position {
 
 func (p position) clone() position {
 	c := position{DowngradeGuard: downgradeGuard, Version: p.Version, Shards: make(map[string]shardPosition, len(p.Shards))}
-	if p.ServerStartedAt != nil {
-		t := *p.ServerStartedAt
-		c.ServerStartedAt = &t
-	}
+	c.ServerStartedAt = copyTime(p.ServerStartedAt)
+	c.ServerHorizonAt = copyTime(p.ServerHorizonAt)
 	for k, v := range p.Shards {
+		v.VerifiedAt = copyTime(v.VerifiedAt)
 		c.Shards[k] = v
 	}
 	return c
+}
+
+func copyTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	return &c
+}
+
+// laterOf returns the later of two times; nil counts as unknown.
+func laterOf(a, b *time.Time) *time.Time {
+	switch {
+	case a == nil:
+		return copyTime(b)
+	case b == nil || !b.After(*a):
+		return copyTime(a)
+	default:
+		return copyTime(b)
+	}
 }
 
 // decoded is the result of decodePosition: either a version 1 position or a
@@ -206,6 +266,7 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 	var w struct {
 		Version         *int                     `json:"version"`
 		ServerStartedAt *time.Time               `json:"serverStartedAt"`
+		ServerHorizonAt *time.Time               `json:"serverHorizonAt"`
 		Shards          map[string]shardPosition `json:"shards"`
 		SequenceNumber  json.RawMessage          `json:"sequenceNumber"`
 		ShardID         string                   `json:"shardId"`
@@ -235,7 +296,13 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 	// could skip records. Without an anchor the shards that have no entry start
 	// at TRIM_HORIZON (startFor): records written before the pipeline started
 	// can be read, none is skipped.
-	p := position{DowngradeGuard: downgradeGuard, Version: positionVersion, ServerStartedAt: w.ServerStartedAt, Shards: w.Shards}
+	p := position{
+		DowngradeGuard:  downgradeGuard,
+		Version:         positionVersion,
+		ServerStartedAt: w.ServerStartedAt,
+		ServerHorizonAt: w.ServerHorizonAt,
+		Shards:          w.Shards,
+	}
 	if p.Shards == nil {
 		p.Shards = map[string]shardPosition{}
 	}
@@ -243,12 +310,20 @@ func decodePosition(raw opencdc.Position) (decoded, error) {
 		if id == "" {
 			return decoded{}, invalidPosition("the saved position has a shard with an empty ID", nil)
 		}
-		if !sp.Done && sp.SequenceNumber == "" {
+		if !sp.Done && sp.SequenceNumber == "" && sp.Continuation == "" {
 			return decoded{}, invalidPosition(fmt.Sprintf("shard %s has neither a sequence number nor done=true", id), nil)
 		}
 		if sp.SequenceNumber != "" {
 			if _, err := parseSequenceNumber(sp.SequenceNumber); err != nil {
 				return decoded{}, invalidPosition(fmt.Sprintf("shard %s has an invalid sequence number", id), err)
+			}
+		}
+		if sp.Continuation != "" {
+			if _, err := parseSequenceNumber(sp.Continuation); err != nil {
+				return decoded{}, invalidPosition(fmt.Sprintf("shard %s has an invalid continuation sequence number", id), err)
+			}
+			if sp.VerifiedAt == nil {
+				return decoded{}, invalidPosition(fmt.Sprintf("shard %s has a continuation sequence number without verifiedAt", id), nil)
 			}
 		}
 	}
@@ -274,9 +349,10 @@ func newTracker(p position) *tracker {
 }
 
 // advance records that Read returned the record with sequence number seq of
-// shard. Invariant: positions are monotonic per shard, so a record that is not
-// after the shard's last one is refused instead of moving the position back.
-func (t *tracker) advance(shard, seq string) error {
+// shard, which arrived at arrival (nil when unknown). Invariant: positions are
+// monotonic per shard, so a record that is not after the shard's last one is
+// refused instead of moving the position back.
+func (t *tracker) advance(shard, seq string, arrival *time.Time) error {
 	cur := t.pos.Shards[shard]
 	if cur.Done {
 		return &PositionError{
@@ -306,14 +382,62 @@ func (t *tracker) advance(shard, seq string) error {
 	} else if _, err := parseSequenceNumber(seq); err != nil {
 		return invalidPosition(fmt.Sprintf("shard %s delivered an invalid sequence number", shard), err)
 	}
-	t.pos.Shards[shard] = shardPosition{SequenceNumber: seq}
+	if cur.Continuation != "" {
+		// Every record up to the continuation number was delivered, so a
+		// record at or before it breaks what the number promised: resuming
+		// after it would have skipped this record.
+		c, _ := parseSequenceNumber(cur.Continuation) // decodePosition and continueAt parsed it
+		// guard: record-after-continuation tests=TestTracker
+		if next, err := parseSequenceNumber(seq); err != nil || next.Cmp(c) <= 0 {
+			return &PositionError{
+				Code:       CodePositionRegression,
+				ConfigPath: configPathStream,
+				Detail:     fmt.Sprintf("shard %s delivered sequence number %s, not after its continuation sequence number %s", shard, seq, cur.Continuation),
+				Fix:        resetFix,
+			}
+		}
+	}
+	// A record after the continuation number replaces it: the shard resumes
+	// at this record now.
+	t.pos.Shards[shard] = shardPosition{SequenceNumber: seq, VerifiedAt: laterOf(cur.VerifiedAt, arrival)}
 	return nil
 }
 
-// markDone records that shard was closed and drained.
-func (t *tracker) markDone(shard string) {
+// continueAt records that every record of shard up to the continuation
+// sequence number cont was returned by Read, as of a subscription that started
+// at the AWS time at (see shardPosition). A continuation number that is not
+// ahead of what the shard already has is ignored, so the resume point never
+// moves back (invariant 2).
+func (t *tracker) continueAt(shard, cont string, at time.Time) {
+	cur := t.pos.Shards[shard]
+	if cur.Done {
+		return
+	}
+	c, err := parseSequenceNumber(cont)
+	if err != nil || c.Sign() <= 0 {
+		return
+	}
+	for _, have := range []string{cur.SequenceNumber, cur.Continuation} {
+		if have == "" {
+			continue
+		}
+		if h, err := parseSequenceNumber(have); err != nil || c.Cmp(h) < 0 {
+			return
+		}
+	}
+	cur.Continuation = cont
+	cur.VerifiedAt = laterOf(cur.VerifiedAt, &at)
+	t.pos.Shards[shard] = cur
+}
+
+// markDone records that shard was closed and drained. at is the shard's
+// verified time (see shardPosition), which its child shards inherit; nil when
+// unknown.
+func (t *tracker) markDone(shard string, at *time.Time) {
 	cur := t.pos.Shards[shard]
 	cur.Done = true
+	cur.Continuation = ""
+	cur.VerifiedAt = laterOf(cur.VerifiedAt, at)
 	t.pos.Shards[shard] = cur
 }
 
@@ -326,7 +450,53 @@ type resumeState struct {
 	pos position
 	// fresh is true when there was no saved position.
 	fresh bool
+	// afterContinuation is the set of shards that resume AFTER their saved
+	// continuation number: its verifiedAt is recent enough that no record
+	// after it can have expired (resolvePosition).
+	afterContinuation map[string]bool
 }
+
+// expiry is what the retention checks need: the time of the Kinesis service
+// and the stream's retention period.
+type expiry struct {
+	// now is the Kinesis service's clock (the Date header of a response); nil
+	// when the response had none.
+	now *time.Time
+	// retention is the stream's retention period (DescribeStream).
+	retention time.Duration
+}
+
+// expiryMargin is how much newer than the stream's trim horizon (now minus the
+// retention period) a verified time must be before a resume relies on it. It
+// covers the skew between AWS hosts, the Date header's one-second resolution,
+// and a trim horizon that moves while the source starts. Stopping early is
+// acceptable, a skipped record is not.
+const expiryMargin = 5 * time.Minute
+
+// keptSince returns the arrival time from which the stream is known to still
+// hold every record: the service's time minus the retention period, plus
+// expiryMargin. Without the service's time there is no such time that is known
+// not to be too early, so it fails closed.
+func (e expiry) keptSince() (time.Time, error) {
+	if e.now == nil || e.now.IsZero() {
+		return time.Time{}, &PositionError{
+			Code:       CodeServerTimeUnavailable,
+			ConfigPath: configPathStream,
+			Detail: "the Kinesis response had no usable Date header, so whether the records a shard resumes at are still within " +
+				"the stream's retention period cannot be checked against AWS's clock",
+			Fix: "check that nothing between Conduit and the Kinesis endpoint (proxy, aws.url) strips the Date response header; " + resetFix,
+		}
+	}
+	return e.now.Add(-e.retention).Add(expiryMargin), nil
+}
+
+// positionFormatSince is a time before which no position of this format can
+// have been written: the first commit of connector 0.3.0's format was authored
+// on 2026-12-21 at 14:46 UTC (conduit-connector-kinesis#658). A pipeline that
+// saved such a position started no earlier, so it is a lower bound for the
+// records a shard without progress has to read when the position carries no
+// time of its own (positions written by 0.3.0).
+var positionFormatSince = time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
 
 // resolvePosition turns the saved position and the stream's shard listing
 // into the state to start from, or into an error that stops the pipeline.
@@ -335,35 +505,12 @@ type resumeState struct {
 // replaced by LATEST or TRIM_HORIZON: that could skip or silently re-read
 // records.
 //
-// hostNow is the Conduit host's clock and serverNow the Kinesis service's (nil
-// when the response had no usable Date header); see startAnchor.
-func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest, firstRun bool, hostNow time.Time, serverNow *time.Time) (resumeState, error) {
+// hostNow is the Conduit host's clock and exp the Kinesis service's clock (nil
+// when the response had no usable Date header) and the stream's retention
+// period; see startAnchor and keptSince.
+func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLatest, firstRun bool, hostNow time.Time, exp expiry) (resumeState, error) {
 	if len(raw) == 0 {
-		// Invariant 3: no saved position on a pipeline that has run before
-		// means nothing was acknowledged (Conduit stores a position only
-		// when it acks), so where the first run started is unknown. LATEST
-		// would skip the records read and not acknowledged, and the ones
-		// written while the pipeline was down. Fail closed.
-		if startFromLatest && !firstRun {
-			return resumeState{}, &PositionError{
-				Code:       CodeStartPositionLost,
-				ConfigPath: "startFromLatest",
-				Detail: "the pipeline has run before but no record was acknowledged, so there is no saved position " +
-					"and the point it started from is unknown; starting at the tip again could skip records",
-				Fix: "set startFromLatest to false to re-read the stream from the oldest retained record " +
-					"(records already delivered are delivered again), or recreate the source connector to start at the tip " +
-					"and accept that records written since it first started are not read",
-			}
-		}
-		p := newPosition()
-		if startFromLatest {
-			at, err := startAnchor(hostNow, serverNow)
-			if err != nil {
-				return resumeState{}, err
-			}
-			p.ServerStartedAt = &at
-		}
-		return resumeState{pos: p, fresh: true}, nil
+		return freshPosition(startFromLatest, firstRun, hostNow, exp)
 	}
 
 	d, err := decodePosition(raw)
@@ -404,7 +551,176 @@ func resolvePosition(listing []types.Shard, raw opencdc.Position, startFromLates
 			Fix: "check that streamName points to the stream the pipeline was reading, and that the pipeline was not stopped for longer than the stream's retention period; " + resetFix,
 		}
 	}
-	return resumeState{pos: p}, nil
+
+	st := resumeState{pos: p, afterContinuation: map[string]bool{}}
+	ids = make(map[string]bool, len(p.Shards))
+	for id := range p.Shards {
+		ids[id] = true
+	}
+	for _, id := range sortedKeys(ids) {
+		sp := p.Shards[id]
+		if sp.Done || sp.Continuation == "" {
+			continue
+		}
+		after, err := continuationKept(id, sp, exp)
+		if err != nil {
+			return resumeState{}, err
+		}
+		st.afterContinuation[id] = after
+	}
+	return st, nil
+}
+
+// freshPosition is the state of a start without a saved position.
+func freshPosition(startFromLatest, firstRun bool, hostNow time.Time, exp expiry) (resumeState, error) {
+	// Invariant 3: no saved position on a pipeline that has run before
+	// means nothing was acknowledged (Conduit stores a position only
+	// when it acks), so where the first run started is unknown. LATEST
+	// would skip the records read and not acknowledged, and the ones
+	// written while the pipeline was down. Fail closed.
+	if startFromLatest && !firstRun {
+		return resumeState{}, &PositionError{
+			Code:       CodeStartPositionLost,
+			ConfigPath: "startFromLatest",
+			Detail: "the pipeline has run before but no record was acknowledged, so there is no saved position " +
+				"and the point it started from is unknown; starting at the tip again could skip records",
+			Fix: "set startFromLatest to false to re-read the stream from the oldest retained record " +
+				"(records already delivered are delivered again), or recreate the source connector to start at the tip " +
+				"and accept that records written since it first started are not read",
+		}
+	}
+	p := newPosition()
+	if startFromLatest {
+		at, err := startAnchor(hostNow, exp.now)
+		if err != nil {
+			return resumeState{}, err
+		}
+		p.ServerStartedAt = &at
+	} else if exp.now != nil && !exp.now.IsZero() {
+		// The time the shards without progress are checked against on a
+		// restart (checkRetained). Without the service's time there is
+		// none, and positionFormatSince is used instead.
+		at := exp.now.UTC()
+		if hostNow.Before(at) {
+			at = hostNow.UTC()
+		}
+		p.ServerHorizonAt = &at
+	}
+	return resumeState{pos: p, fresh: true}, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// continuationKept decides how a shard with a saved continuation number
+// resumes: after it (true) when no record after it can have expired, or AT its
+// last record (false), which the listener verifies like any resume at a record.
+//
+// Invariant 3: a continuation number has no record to verify a resume with.
+// Every record after it arrived at or after its verifiedAt (see
+// shardPosition), so while verifiedAt is within the stream's retention period
+// none of them has expired. When it is not, and the shard has no record to
+// fall back to, there is nothing that shows continuity: fail closed.
+func continuationKept(shardID string, sp shardPosition, exp expiry) (bool, error) {
+	since, err := exp.keptSince()
+	// guard: continuation-within-retention tests=TestContinuationKept|TestResolvePosition
+	if err != nil || sp.VerifiedAt.Before(since) {
+		if sp.SequenceNumber != "" {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return false, &PositionError{
+			Code:       CodePositionExpired,
+			ConfigPath: configPathStream,
+			Detail: fmt.Sprintf("shard %s resumes after continuation sequence number %s, verified at %s, which is older than what the "+
+				"stream still holds (records that arrived since about %s, from its retention period of %s); records written after it may have "+
+				"expired before they were read", shardID, sp.Continuation, sp.VerifiedAt.UTC().Format(time.RFC3339),
+				since.Add(-expiryMargin).UTC().Format(time.RFC3339), exp.retention),
+			Fix: "this happens when the pipeline was stopped, or read no record from any shard, for longer than the stream's retention period; " + resetFix,
+		}
+	}
+	return true, nil
+}
+
+// retainedSince is the earliest arrival time of a record that a shard without
+// progress (no sequence number, no continuation number) has to read.
+//
+//   - A child shard has no record older than the last one of its parents, so
+//     the latest verified time of its parents (parentAt, nil when unknown) is
+//     a lower bound.
+//   - Otherwise it is the time the pipeline first started: the records a
+//     shard had then that are about to expire are not waited for, the same as
+//     during a run (see the README). That is serverHorizonAt or the start
+//     anchor, and positionFormatSince for a position that has neither (written
+//     by 0.3.0, or without a Date header): no pipeline with this position
+//     format started before it.
+//   - A pipeline that started from LATEST does not read records from before
+//     its start anchor, whichever shard they are on.
+func retainedSince(sh types.Shard, pos position, parentAt func(string) *time.Time) time.Time {
+	var since *time.Time
+	for _, parent := range []*string{sh.ParentShardId, sh.AdjacentParentShardId} {
+		if parent != nil {
+			since = laterOf(since, parentAt(*parent))
+		}
+	}
+	var anchor *time.Time
+	if pos.ServerStartedAt != nil {
+		anchor = aws.Time(pos.ServerStartedAt.Add(-anchorMargin))
+	}
+	if since == nil {
+		since = laterOf(pos.ServerHorizonAt, anchor)
+	}
+	if since == nil {
+		since = &positionFormatSince
+	}
+	return *laterOf(since, anchor)
+}
+
+// checkRetained fails when a shard without progress starts at TRIM_HORIZON or
+// at the start anchor (start) and records it has to read (since, see
+// retainedSince) can have expired.
+//
+// Invariant 3: the subscription starts at the oldest record the stream still
+// has or at a time; neither shows that nothing expired before it. Only the
+// stream's retention period does: when since is within it, every record the
+// shard has to read is still there. Otherwise fail closed.
+func checkRetained(shardID string, start types.StartingPosition, since time.Time, exp expiry) error {
+	kept, err := exp.keptSince()
+	if err != nil {
+		return err
+	}
+	// guard: unread-shard-within-retention tests=TestCheckRetained|TestSource_RestartPastRetentionFailsClosed
+	if since.Before(kept) {
+		return retentionError(shardID, start, since, kept, exp)
+	}
+	return nil
+}
+
+func retentionError(shardID string, start types.StartingPosition, since, kept time.Time, exp expiry) error {
+	return &PositionError{
+		Code:       CodePositionExpired,
+		ConfigPath: configPathStream,
+		Detail: fmt.Sprintf("shard %s has no progress in the saved position and starts at %s; it has to read the records that "+
+			"arrived since %s, but the stream only keeps records that arrived since about %s (retention period %s), so some may "+
+			"have expired before they were read", shardID, describeStart(start), since.UTC().Format(time.RFC3339),
+			kept.Add(-expiryMargin).UTC().Format(time.RFC3339), exp.retention),
+		Fix: "this happens when the pipeline was stopped for longer than the stream's retention period; " + resetFix,
+	}
+}
+
+func describeStart(p types.StartingPosition) string {
+	if p.Timestamp != nil {
+		return fmt.Sprintf("%s %s", p.Type, p.Timestamp.UTC().Format(time.RFC3339))
+	}
+	return string(p.Type)
 }
 
 // migrateLegacy converts a 0.2.x position. It is only unambiguous when the
@@ -441,9 +757,11 @@ func migrateLegacy(l legacyPosition, listing []types.Shard) (resumeState, error)
 // anchorMargin is subtracted from the start anchor. The anchor is already the
 // Kinesis service's clock (startAnchor); the margin covers the skew between the
 // AWS host that answered the request and the one that stamps
-// ApproximateArrivalTimestamp, and the Date header's one-second resolution. A
-// duplicate is acceptable, a skipped record is not.
-const anchorMargin = 5 * time.Second
+// ApproximateArrivalTimestamp, and the Date header's one-second resolution.
+// That the two agree within it is not verified against AWS, so it is wide: it
+// costs at most 5 minutes of records read again on a restart of a pipeline
+// that started from LATEST. A duplicate is acceptable, a skipped record is not.
+const anchorMargin = 5 * time.Minute
 
 // startAnchor returns the instant a first start from LATEST is anchored on: the
 // earlier of the host clock and the Kinesis service's clock (the Date header of
@@ -477,18 +795,30 @@ func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
 
 // startFor returns where a shard subscription starts.
 //
+//   - A shard with a continuation number that is within the stream's
+//     retention period resumes AFTER it (resolvePosition, continuationKept).
 //   - A shard with progress resumes AT its last sequence number, so the record
 //     the saved position ends on is delivered again first. That record is the
 //     proof that nothing between it and the next one expired (verifyResume);
 //     AFTER_SEQUENCE_NUMBER would leave no way to tell a clamped start from a
 //     continuous one.
 //   - A shard without progress starts at the oldest record (TRIM_HORIZON), or at
-//     the time the pipeline started when it started from LATEST. Never at LATEST
+//     the time the pipeline started when it started from LATEST; checkRetained
+//     decides whether that is still safe. Never at LATEST
 //     later on: the shard may have received records since, and LATEST would skip
 //     them. A duplicate is acceptable, a skipped record is not.
 //   - On a first start the initial shards honor startFromLatest.
 func startFor(shardID string, st resumeState, initial, startFromLatest bool) types.StartingPosition {
-	if sp, ok := st.pos.Shards[shardID]; ok && sp.SequenceNumber != "" {
+	sp, ok := st.pos.Shards[shardID]
+	// guard: resume-after-saved-continuation tests=TestStartFor|TestResolvePosition|TestSource_RestartAfterIdleShard
+	if ok && sp.Continuation != "" && st.afterContinuation[shardID] {
+		cont := sp.Continuation
+		return types.StartingPosition{
+			Type:           types.ShardIteratorTypeAfterSequenceNumber,
+			SequenceNumber: &cont,
+		}
+	}
+	if ok && sp.SequenceNumber != "" {
 		seq := sp.SequenceNumber
 		// guard: resume-at-saved-record tests=TestStartFor|TestSource_ResumeDetectsClampedSequenceNumber
 		return types.StartingPosition{
@@ -524,14 +854,45 @@ func parentsDrained(sh types.Shard, listed map[string]bool, drained map[string]b
 	return true
 }
 
-// expiredError wraps an error from Kinesis for a subscription that resumes
-// after a saved sequence number.
-func expiredError(shardID, seq string, err error) error {
+// subscribeError gives an error from Kinesis for a subscription or shard
+// iterator that starts at the sequence number seq (nil for other starts) a
+// code. Only a refused sequence number is kinesis.position_expired: a missing
+// consumer, stream or shard has another remedy than a position reset.
+func subscribeError(shardID string, seq *string, err error) error {
 	var invalid *types.InvalidArgumentException
 	var notFound *types.ResourceNotFoundException
-	if !errors.As(err, &invalid) && !errors.As(err, &notFound) {
-		return err
+	switch {
+	case errors.As(err, &invalid) && seq != nil:
+		return expiredError(shardID, *seq, err)
+	case errors.As(err, &notFound):
+		msg := strings.ToLower(aws.ToString(notFound.Message))
+		switch {
+		case seq != nil && strings.Contains(msg, "sequence"):
+			return expiredError(shardID, *seq, err)
+		case strings.Contains(msg, "consumer"):
+			return &PositionError{
+				Code:       CodeConsumerNotFound,
+				ConfigPath: configPathStream,
+				Detail:     fmt.Sprintf("Kinesis does not know the enhanced fan-out consumer this source registered (shard %s)", shardID),
+				Fix: "restart the pipeline: the source registers a new consumer and resumes from its saved position. " +
+					"Check that nothing else deregisters consumers named conduit-connector-kinesis-source-*",
+				Err: err,
+			}
+		default:
+			return &PositionError{
+				Code:       CodeResourceNotFound,
+				ConfigPath: configPathStream,
+				Detail:     fmt.Sprintf("Kinesis does not know the stream or shard %s", shardID),
+				Fix:        "check that streamName points to an existing stream and that it was not deleted or recreated",
+				Err:        err,
+			}
+		}
 	}
+	return err
+}
+
+// expiredError is the error for a sequence number that Kinesis refused.
+func expiredError(shardID, seq string, err error) error {
 	return &PositionError{
 		Code:       CodePositionExpired,
 		ConfigPath: configPathStream,
@@ -559,8 +920,8 @@ func resumeGapError(shardID, want, got string) error {
 		ConfigPath: configPathStream,
 		Detail: detail + "; the record is no longer in the stream, probably older than the stream's retention period, " +
 			"so records written after it may have expired before they were read and continuity cannot be shown",
-		Fix: "check that streamName points to the stream the pipeline was reading; if a shard had no new record for longer " +
-			"than the retention period this also happens without a loss; " + resetFix,
+		Fix: "check that streamName points to the stream the pipeline was reading; if the pipeline read no record from any shard " +
+			"for longer than the retention period before it stopped, this also happens without a loss; " + resetFix,
 	}
 }
 

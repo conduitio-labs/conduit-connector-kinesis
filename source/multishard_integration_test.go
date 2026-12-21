@@ -138,6 +138,7 @@ func TestSource_MultiShardResumeNeitherSkipsNorRepeats(t *testing.T) {
 	}
 
 	first := newTestSource(streamName)
+	defer teardownQuietly(ctx, first)
 	is.NoErr(first.Open(ctx, nil))
 	all := readN(ctx, t, first, shards*perShard)
 	is.NoErr(first.Teardown(ctx))
@@ -160,6 +161,7 @@ func TestSource_MultiShardResumeNeitherSkipsNorRepeats(t *testing.T) {
 			want := byShard(all[cut+1:])
 
 			src := newTestSource(streamName)
+			defer teardownQuietly(ctx, src)
 			is.NoErr(src.Open(ctx, all[cut].pos))
 			got := readQuiet(ctx, t, src, 5*time.Second)
 
@@ -215,6 +217,7 @@ func TestSource_LegacyPosition(t *testing.T) {
 
 		// the sequence number of record 2, as v0.2.2 would have saved it
 		probe := newTestSource(streamName)
+		defer teardownQuietly(ctx, probe)
 		is.NoErr(probe.Open(ctx, nil))
 		recs := readN(ctx, t, probe, 6)
 		is.NoErr(probe.Teardown(ctx))
@@ -223,6 +226,7 @@ func TestSource_LegacyPosition(t *testing.T) {
 		seq := d2.pos.Shards[recs[2].shard].SequenceNumber
 
 		src := newTestSource(streamName)
+		defer teardownQuietly(ctx, src)
 		is.NoErr(src.Open(ctx, legacyOf(recs[2].shard, seq)))
 		got := readN(ctx, t, src, 3)
 		is.NoErr(src.Teardown(ctx))
@@ -242,6 +246,7 @@ func TestSource_LegacyPosition(t *testing.T) {
 		client := testutils.NewTestClient(ctx, is)
 
 		src := newTestSource(streamName)
+		defer teardownQuietly(ctx, src)
 		err := src.Open(ctx, fixture)
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -266,6 +271,7 @@ func TestSource_PositionFailsClosed(t *testing.T) {
 		client := testutils.NewTestClient(ctx, is)
 
 		src := newTestSource(streamName)
+		defer teardownQuietly(ctx, src)
 		err := src.Open(ctx, opencdc.Position(`{"version":1,"shards":{"shardId-000000000099":{"sequenceNumber":"123"}}}`))
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -280,6 +286,7 @@ func TestSource_PositionFailsClosed(t *testing.T) {
 		defer cleanup()
 
 		src := newTestSource(streamName)
+		defer teardownQuietly(ctx, src)
 		err := src.Open(ctx, opencdc.Position(`{"version":7,"shards":{}}`))
 		var pe *PositionError
 		is.True(errors.As(err, &pe))
@@ -294,6 +301,7 @@ func TestSource_PositionFailsClosed(t *testing.T) {
 		client := testutils.NewTestClient(ctx, is)
 
 		src := newTestSource(streamName)
+		defer teardownQuietly(ctx, src)
 		base := src.httpClient.Transport
 		// Answer SubscribeToShard like Kinesis does for a sequence number
 		// that is out of the retention period.
@@ -365,6 +373,7 @@ func TestSource_SplitReadsParentBeforeChildren(t *testing.T) {
 	}
 
 	first := newTestSource(streamName)
+	defer teardownQuietly(ctx, first)
 	is.NoErr(first.Open(ctx, nil))
 	all := readN(ctx, t, first, 4+6)
 	is.NoErr(first.Teardown(ctx))
@@ -382,6 +391,7 @@ func TestSource_SplitReadsParentBeforeChildren(t *testing.T) {
 	// restart from a child record: the parent is not read again, the
 	// children continue after their last record
 	src := newTestSource(streamName)
+	defer teardownQuietly(ctx, src)
 	is.NoErr(src.Open(ctx, all[6].pos))
 	got := readQuiet(ctx, t, src, 5*time.Second)
 	is.NoErr(src.Teardown(ctx))
@@ -408,6 +418,7 @@ func TestSource_SplitWhileRunning(t *testing.T) {
 
 	testutils.PutRecords(ctx, is, client, streamName, 0, 3)
 	src := newTestSource(streamName)
+	defer teardownQuietly(ctx, src)
 	is.NoErr(src.Open(ctx, nil))
 	before := readN(ctx, t, src, 3)
 	is.Equal(payloads(before), []string{"rec-0000", "rec-0001", "rec-0002"})
