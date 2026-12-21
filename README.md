@@ -27,6 +27,26 @@ The Source connector for AWS Kinesis opens subscriptions to each of the availabl
 | `streamName`          | The AWS Kinesis stream name                                          | true     | ""            |
 | `startFromLatest`     | Set this value to true to ignore any records already in the stream   | false    | false         |
 
+### Position and resuming
+
+Kinesis sequence numbers only mean something inside the shard that issued them, so a position records the last sequence number of every shard (and which closed shards were fully read), as JSON with a `version` field. After a restart each shard resumes after its own last record; a shard that has no progress yet starts at the oldest record. Records can be delivered again after a crash (at-least-once), never skipped.
+
+When a shard is split or merged, the connector reads the closed parent shard to its end before it reads its children, and it picks up the children while it runs.
+
+The connector stops with an error code instead of guessing when it cannot resume safely:
+
+| code | meaning | what to do |
+| ---- | ------- | ---------- |
+| `kinesis.legacy_position_ambiguous` | The saved position comes from connector 0.2.x and the stream has more than one shard. | Reset the pipeline's position and choose `startFromLatest` (see the release notes). |
+| `kinesis.legacy_position_shard_mismatch` | A 0.2.x position names a shard the stream does not have. | Check `streamName`, or reset the position. |
+| `kinesis.position_invalid` | The saved position cannot be read. | Reset the position. |
+| `kinesis.position_version_unsupported` | The saved position was written by a newer connector version. | Run that version, or reset the position. |
+| `kinesis.shard_missing` | The position has unfinished progress for a shard that the stream no longer has. | Check `streamName` and the stream's retention; reset the position to accept the loss. |
+| `kinesis.position_expired` | Kinesis refuses the saved sequence number of a shard. | Check `streamName` and the stream's retention; reset the position to accept the loss. |
+| `kinesis.position_regression` | A record arrived that is not after the previous record of its shard. | Reset the position and report it. |
+
+To reset the position, recreate the pipeline or reset the source's position, then set `startFromLatest` to `false` to read from the oldest retained record (records already delivered are delivered again) or to `true` to start at the tip (records written while the pipeline was stopped are not read).
+
 [Here's](./source/pipeline.example.yaml) an example of a complete configuration pipeline for a Kinesis source connector.
 
 ## Destination
