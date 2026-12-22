@@ -1122,7 +1122,9 @@ func (s *Source) listShardsWithTime(ctx context.Context) ([]types.Shard, *time.T
 			return nil, nil, fmt.Errorf("list shards: %w", err)
 		}
 		if now == nil {
-			now = serverTime(out.ResultMetadata)
+			if now, err = s.serverTime(out.ResultMetadata); err != nil {
+				return nil, nil, fmt.Errorf("list shards: %w", err)
+			}
 		}
 		shards = append(shards, out.Shards...)
 		if out.NextToken == nil {
@@ -1312,11 +1314,15 @@ func (s *Source) startShard(ctx context.Context, shardID string, start types.Sta
 		return fmt.Errorf("error creating stream subscription for shard %s: %w", shardID, subscribeError(shardID, start.SequenceNumber, err))
 	}
 	logEvt.Msg("subscribed to shard")
-	subAt := serverTime(subscriptionResponse.ResultMetadata)
 
 	stream := subscriptionResponse.GetStream()
 	if stream == nil {
 		return fmt.Errorf("subscription to shard %s has no event stream", shardID)
+	}
+	subAt, err := s.serverTime(subscriptionResponse.ResultMetadata)
+	if err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("subscription to shard %s: %w", shardID, err)
 	}
 	s.streamMap.Set(shardID, stream)
 	s.mu.Lock()
@@ -1378,17 +1384,35 @@ func (s *Source) resubscribeShard(
 	if stream == nil {
 		return nil, nil, fmt.Errorf("subscription to shard %s has no event stream", shardID)
 	}
+	subAt, err := s.serverTime(subscriptionResponse.ResultMetadata)
+	if err != nil {
+		_ = stream.Close()
+		return nil, nil, fmt.Errorf("subscription to shard %s: %w", shardID, err)
+	}
 	s.streamMap.Set(shardID, stream)
 	sdk.Logger(ctx).Info().Str("shardID", shardID).Str("type", string(startingPosition.Type)).Msg("resubscribed to shard")
-	return stream, serverTime(subscriptionResponse.ResultMetadata), nil
+	return stream, subAt, nil
 }
 
 // serverTime is the Kinesis service's clock from a response's Date header, nil
 // when it had none. The AWS SDK reads it for its own clock-skew correction.
-func serverTime(md middleware.Metadata) *time.Time {
-	if t, ok := awsmiddleware.GetServerTime(md); ok && !t.IsZero() {
-		t = t.UTC()
-		return &t
+//
+// Every Date header the source uses goes through here: the start anchor and
+// the retention checks (ListShards), the verifiedAt saved with a continuation
+// number (ListShards before a subscription) and the renewal check
+// (SubscribeToShard). So each is checked against the host clock, read when the
+// response arrived, and a disagreement beyond anchorMargin fails with
+// kinesis.clock_skew (checkClockSkew).
+func (s *Source) serverTime(md middleware.Metadata) (*time.Time, error) {
+	t, ok := awsmiddleware.GetServerTime(md)
+	if !ok || t.IsZero() {
+		// No Date header is not an error here: every caller treats a nil time
+		// as "no AWS time" and fails closed or falls back on its own.
+		return nil, nil //nolint:nilnil // nil time means no Date header, see above
 	}
-	return nil
+	t = t.UTC()
+	if err := checkClockSkew(s.now(), t); err != nil {
+		return nil, err
+	}
+	return &t, nil
 }

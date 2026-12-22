@@ -441,9 +441,11 @@ func TestSource_RenewalDetectsClampedSequenceNumber(t *testing.T) {
 }
 
 // A pipeline that first started from LATEST on a host whose clock runs ahead of
-// AWS. A shard with no acknowledged record resumes at the time the pipeline
-// started. Connector 0.3.0 took that time from the host clock, ten minutes
-// late here, and skipped the record written to that shard after the start.
+// AWS, within anchorMargin. A shard with no acknowledged record resumes at the
+// time the pipeline started, minus the margin, and reads the record written to
+// that shard after the start. Connector 0.3.0 took that time from the host
+// clock alone; a clock further ahead now stops the source
+// (TestSource_ClockSkewFailsClosed).
 func TestSource_StartFromLatestSkewedHostClock(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	is := is.New(t)
@@ -454,7 +456,7 @@ func TestSource_StartFromLatestSkewedHostClock(t *testing.T) {
 	client := testutils.NewTestClient(ctx, is)
 	keys := testutils.OpenShardHashKeys(ctx, is, client, streamName)
 	is.Equal(len(keys), 2)
-	skewed := func() time.Time { return time.Now().Add(10 * time.Minute) }
+	skewed := func() time.Time { return time.Now().Add(4 * time.Minute) }
 
 	first := newTestSource(streamName)
 	defer teardownQuietly(ctx, first)
@@ -479,6 +481,53 @@ func TestSource_StartFromLatestSkewedHostClock(t *testing.T) {
 	got, _ = readPayload(ctx, is, resumed)
 	is.Equal(got, "b-0")
 	is.NoErr(resumed.Teardown(ctx))
+}
+
+// The host clock and the Date header of the Kinesis responses differ by more
+// than anchorMargin. On a first start from LATEST the anchor would be late if
+// the clock that is right were the one ahead, and a wrong Date header would
+// also move the retention checks; which clock is wrong cannot be known, so
+// Open stops with kinesis.clock_skew before it registers a consumer. Within
+// the margin the same start goes ahead.
+func TestSource_ClockSkewFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hostShift time.Duration
+		dateShift time.Duration
+		want      string
+	}{
+		{name: "host ahead", hostShift: 10 * time.Minute, want: CodeClockSkew},
+		{name: "Date ahead", dateShift: 10 * time.Minute, want: CodeClockSkew},
+		{name: "within margin", dateShift: 4 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+			is := is.New(t)
+			ctx := context.Background()
+
+			streamName, cleanup := testutils.SetupTestStream(ctx, is)
+			defer cleanup()
+			client := testutils.NewTestClient(ctx, is)
+
+			ct := newClampingTransport()
+			ct.shiftDate(tc.dateShift)
+			src := newTestSource(streamName)
+			defer teardownQuietly(ctx, src)
+			src.config.StartFromLatest = true
+			src.httpClient = &http.Client{Transport: ct}
+			src.now = func() time.Time { return time.Now().Add(tc.hostShift) }
+			is.NoErr(src.LifecycleOnCreated(ctx, nil))
+			err := src.Open(ctx, nil)
+			if tc.want == "" {
+				is.NoErr(err)
+				is.NoErr(src.Teardown(ctx))
+				return
+			}
+			is.Equal(errCode(err), tc.want)
+			is.NoErr(src.Teardown(ctx))
+			is.Equal(testutils.ConsumerCount(ctx, is, client, streamName), 0)
+		})
+	}
 }
 
 // An idle shard whose last record has aged out of the stream while the
@@ -632,6 +681,9 @@ func TestSource_RestartPastRetentionFailsClosed(t *testing.T) {
 			defer teardownQuietly(ctx, late)
 			late.config.StartFromLatest = latest
 			late.httpClient = &http.Client{Transport: ct}
+			// Both clocks 25 h on, so the clock-skew check passes and the
+			// retention check is what stops the start.
+			late.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
 			err := late.Open(ctx, pos)
 			is.Equal(errCode(err), CodePositionExpired)
 			is.True(strings.Contains(err.Error(), "shardId-000000000001"))

@@ -114,6 +114,11 @@ const (
 	// resume needs it to check a shard against the stream's retention period,
 	// and the service response had no usable Date header.
 	CodeServerTimeUnavailable = "kinesis.server_time_unavailable"
+	// CodeClockSkew: the host clock and the Date header of a Kinesis response
+	// differ by more than anchorMargin, in either direction. The start
+	// anchor, the retention checks and the times saved with continuation
+	// numbers rely on both being right within that margin.
+	CodeClockSkew = "kinesis.clock_skew"
 	// CodeConsumerNotFound: Kinesis does not know the enhanced fan-out
 	// consumer the source registered (for instance, it was deregistered by
 	// someone else while the pipeline ran).
@@ -848,11 +853,49 @@ func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
 				"or set startFromLatest to false to read the stream from the oldest retained record",
 		}
 	}
-	// guard: start-anchor-server-time tests=TestStartAnchor|TestSource_StartFromLatestSkewedHostClock
+	// guard: start-anchor-server-time tests=TestStartAnchor
 	if serverNow.Before(hostNow) {
 		return serverNow.UTC(), nil
 	}
 	return hostNow.UTC(), nil
+}
+
+// checkClockSkew fails when the host clock (hostNow, read when the response
+// arrived) and the Date header of a Kinesis response (serverNow) differ by more
+// than anchorMargin, in either direction.
+//
+// Invariant 3: the start anchor is the earlier of the two clocks minus
+// anchorMargin, and the retention checks and the verifiedAt saved with a
+// continuation number take AWS's time from the Date header. A wrong Date
+// header (a proxy that rewrites it) together with a host clock ahead by the
+// same amount makes the anchor late and skips records; a Date header that is
+// ahead makes verifiedAt late and lets an expired continuation number pass the
+// retention check. Neither can be told from a correct clock by itself, but
+// when the two clocks disagree beyond the margin at least one is wrong, and
+// which one cannot be known: fail closed. What remains is both wrong in the
+// same direction by the same amount.
+func checkClockSkew(hostNow, serverNow time.Time) error {
+	diff := hostNow.Sub(serverNow)
+	// guard: clock-skew tests=TestCheckClockSkew|TestListShardsWithTime_ClockSkew|TestSource_ClockSkewFailsClosed
+	if diff > anchorMargin || diff < -anchorMargin {
+		ahead := "the host clock is ahead of the Date header"
+		if diff < 0 {
+			ahead = "the Date header is ahead of the host clock"
+			diff = -diff
+		}
+		return &PositionError{
+			Code:       CodeClockSkew,
+			ConfigPath: "aws.url",
+			Detail: fmt.Sprintf("the host clock reads %s and the Date header of the Kinesis response reads %s; %s by %s, more than "+
+				"the %s this source tolerates. The time the pipeline starts at, the retention checks and the times saved with "+
+				"continuation numbers rely on both clocks, and with one of them wrong records could be skipped",
+				hostNow.UTC().Format(time.RFC3339), serverNow.UTC().Format(time.RFC3339), ahead, diff.Round(time.Second), anchorMargin),
+			Fix: "synchronize the Conduit host's clock with NTP, or, if the host clock is right, fix the proxy between Conduit and " +
+				"the Kinesis endpoint (aws.url) that rewrites the Date response header; then restart the pipeline. The saved " +
+				"position is unchanged and does not need a reset",
+		}
+	}
+	return nil
 }
 
 // startFor returns where a shard subscription starts.

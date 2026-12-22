@@ -418,6 +418,7 @@ func TestListenShard_StalledRenewalFromContinuation(t *testing.T) {
 	later := subAt.Add(25 * time.Hour)
 	s, feed := startListenerSub(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt)
 	s.client = fakeKinesisAt(t, nil, &later, openShardS0)
+	s.now = func() time.Time { return later } // both clocks moved: no skew
 	s.retention = 24 * time.Hour
 
 	feed.ch <- emptyEvent("150", 0) // caught up: resume after 150
@@ -473,4 +474,117 @@ func TestListenShard_ClosedShardCaughtUpKeepsTime(t *testing.T) {
 	feed.ch <- childShardsEvent()
 	drainBuffer(t, s)
 	is.Equal(*s.parentVerifiedAt("s-0"), lastArrival)
+}
+
+// The host clock and the Date header are both used: the start anchor is the
+// earlier of the two, and the retention checks and the times saved with
+// continuation numbers take the Date header. When they disagree by more than
+// anchorMargin, in either direction, one of them is wrong and the source stops
+// with kinesis.clock_skew.
+func TestCheckClockSkew(t *testing.T) {
+	host := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		date time.Time
+		want string
+	}{
+		{"host ahead", host.Add(-anchorMargin - time.Second), CodeClockSkew},
+		{"Date ahead", host.Add(anchorMargin + time.Second), CodeClockSkew},
+		{"host ahead within margin", host.Add(-anchorMargin), ""},
+		{"Date ahead within margin", host.Add(anchorMargin), ""},
+		{"equal", host, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			err := checkClockSkew(host, tc.date)
+			is.Equal(errCode(err), tc.want)
+			if tc.want != "" {
+				// The message names both times and the difference.
+				is.True(strings.Contains(err.Error(), host.Format(time.RFC3339)))
+				is.True(strings.Contains(err.Error(), tc.date.Format(time.RFC3339)))
+				is.True(strings.Contains(err.Error(), "5m1s"))
+			}
+		})
+	}
+}
+
+// Every ListShards Date the source uses (start anchor, retention checks, the
+// time a continuation number is saved with) comes from listShardsWithTime,
+// which checks it against the host clock.
+func TestListShardsWithTime_ClockSkew(t *testing.T) {
+	host := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		date time.Time
+		want string
+	}{
+		{"host ahead", host.Add(-6 * time.Minute), CodeClockSkew},
+		{"Date ahead", host.Add(6 * time.Minute), CodeClockSkew},
+		{"within margin", host.Add(4 * time.Minute), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			s := newSource()
+			s.now = func() time.Time { return host }
+			s.client = fakeKinesisAt(t, nil, &tc.date, openShardS0)
+			_, now, err := s.listShardsWithTime(context.Background())
+			is.Equal(errCode(err), tc.want)
+			if tc.want == "" {
+				is.NoErr(err)
+				is.Equal(*now, tc.date)
+			}
+		})
+	}
+}
+
+// A first start from LATEST on a host whose clock is ahead (or behind) the
+// Date header by more than anchorMargin stops before the anchor is taken from
+// either clock.
+func TestResolveOpenPosition_ClockSkew(t *testing.T) {
+	host := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		date time.Time
+		want string
+	}{
+		{"host ahead", host.Add(-10 * time.Minute), CodeClockSkew},
+		{"Date ahead", host.Add(10 * time.Minute), CodeClockSkew},
+		{"within margin", host.Add(-4 * time.Minute), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			s := newSource()
+			s.now = func() time.Time { return host }
+			s.config.StartFromLatest = true
+			s.firstRun = true
+			s.retention = 24 * time.Hour
+			s.client = fakeKinesisAt(t, nil, &tc.date, openShardS0)
+			err := s.resolveOpenPosition(context.Background(), nil)
+			is.Equal(errCode(err), tc.want)
+			if tc.want == "" {
+				is.NoErr(err)
+				is.Equal(*s.state.pos.ServerStartedAt, tc.date)
+			}
+		})
+	}
+}
+
+// A renewal lists the shards; the listing's Date is the time a continuation
+// number of the next subscription is saved with, and the time the current
+// one's age is checked against. A Date header 10 minutes ahead of the host
+// clock stops the listener instead of renewing.
+func TestListenShard_RenewalClockSkew(t *testing.T) {
+	is := is.New(t)
+	host := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	ahead := host.Add(10 * time.Minute)
+	s, feed := startListenerSub(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &host)
+	s.now = func() time.Time { return host }
+	s.client = fakeKinesisAt(t, nil, &ahead, openShardS0)
+	s.retention = 24 * time.Hour
+
+	feed.ch <- emptyEvent("150", 0) // caught up: resume after 150
+	drainBuffer(t, s)
+	close(feed.ch) // the subscription ends; the renewal lists the shards
+	_, err := readWithin(t, s)
+	is.Equal(errCode(err), CodeClockSkew)
 }
