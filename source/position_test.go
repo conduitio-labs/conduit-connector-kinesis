@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -586,22 +587,58 @@ func genSequenceNumbers(t *rapid.T, label string, n int) []string {
 	return out
 }
 
+// genTime draws a time with nanoseconds, as positions keep them.
+func genTime(t *rapid.T, label string) time.Time {
+	return time.Unix(rapid.Int64Range(1, 4_000_000_000).Draw(t, label+"-unix"), rapid.Int64Range(0, 999_999_999).Draw(t, label+"-ns")).UTC()
+}
+
+// maybeTime draws nil or a time.
+func maybeTime(t *rapid.T, label string) *time.Time {
+	if !rapid.Bool().Draw(t, label+"-set") {
+		return nil
+	}
+	at := genTime(t, label)
+	return &at
+}
+
+// genShardPosition draws a valid shard entry of every shape the format has:
+// done (with or without a last record and a verified time), a last record,
+// a last record and a continuation number after it, or only a continuation
+// number. A continuation number always comes with its verified time.
+func genShardPosition(t *rapid.T, label string) shardPosition {
+	seqs := genSequenceNumbers(t, label, 2)
+	switch rapid.IntRange(0, 3).Draw(t, label+"-shape") {
+	case 0:
+		return shardPosition{Done: true, SequenceNumber: rapid.SampledFrom([]string{"", seqs[0]}).Draw(t, label+"-seq"), VerifiedAt: maybeTime(t, label+"-at")}
+	case 1:
+		return shardPosition{SequenceNumber: seqs[0], VerifiedAt: maybeTime(t, label+"-at")}
+	case 2:
+		at := genTime(t, label+"-at")
+		return shardPosition{SequenceNumber: seqs[0], Continuation: seqs[1], VerifiedAt: &at}
+	default:
+		at := genTime(t, label+"-at")
+		return shardPosition{Continuation: seqs[1], VerifiedAt: &at}
+	}
+}
+
+// genPosition draws a valid version 1 position with every optional field.
+func genPosition(t *rapid.T) position {
+	p := newPosition()
+	p.ServerStartedAt = maybeTime(t, "serverStartedAt")
+	p.ServerHorizonAt = maybeTime(t, "serverHorizonAt")
+	n := rapid.IntRange(0, 12).Draw(t, "shards")
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("shardId-%012d", rapid.IntRange(0, 999).Draw(t, "id"))
+		p.Shards[id] = genShardPosition(t, id)
+	}
+	return p
+}
+
+// Every field of the format survives encode and decode unchanged: the encoded
+// position decodes to the same value and encodes to the same bytes.
 func TestPositionEncodeDecodeProperty(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		p := newPosition()
-		if rapid.Bool().Draw(t, "hasStartedAt") {
-			at := time.Unix(rapid.Int64Range(1, 4_000_000_000).Draw(t, "unix"), 0).UTC()
-			p.ServerStartedAt = &at
-		}
-		n := rapid.IntRange(0, 12).Draw(t, "shards")
-		for i := 0; i < n; i++ {
-			id := fmt.Sprintf("shardId-%012d", rapid.IntRange(0, 999).Draw(t, "id"))
-			if rapid.Bool().Draw(t, "done") {
-				p.Shards[id] = shardPosition{Done: true, SequenceNumber: rapid.SampledFrom([]string{"", "77"}).Draw(t, "seq")}
-			} else {
-				p.Shards[id] = shardPosition{SequenceNumber: genSequenceNumbers(t, "seq", 1)[0]}
-			}
-		}
+		p := genPosition(t)
 
 		enc := p.encode()
 		d, err := decodePosition(enc)
@@ -613,6 +650,112 @@ func TestPositionEncodeDecodeProperty(t *testing.T) {
 		}
 		if got := d.pos.encode(); string(got) != string(enc) {
 			t.Fatalf("round trip changed the position:\n  %s\n  %s", enc, got)
+		}
+		if !reflect.DeepEqual(d.pos, p) {
+			t.Fatalf("round trip changed the value:\n  %+v\n  %+v", p, d.pos)
+		}
+	})
+}
+
+// v030Shard is a shard entry as connector 0.3.0 wrote it.
+type v030Shard struct {
+	SequenceNumber string `json:"sequenceNumber,omitempty"`
+	Done           bool   `json:"done,omitempty"`
+}
+
+// Any position connector 0.3.0 can write still reads, and resumes each shard
+// where 0.3.0 left it: AT its last record (verified by the subscription), done
+// shards stay done, and shards without an entry start at TRIM_HORIZON. The
+// host-clock startedAt of 0.3.0 is not used as a start anchor.
+func TestV030PositionCompatProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		shards := map[string]v030Shard{}
+		var ids []string
+		n := rapid.IntRange(1, 8).Draw(t, "shards")
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("shardId-%012d", i)
+			ids = append(ids, id)
+			switch rapid.IntRange(0, 2).Draw(t, id+"-shape") {
+			case 0: // no entry
+			case 1:
+				shards[id] = v030Shard{SequenceNumber: genSequenceNumbers(t, id, 1)[0]}
+			default:
+				shards[id] = v030Shard{Done: true}
+			}
+		}
+		raw := map[string]any{"version": 1, "sequenceNumber": 0, "shards": shards}
+		if rapid.Bool().Draw(t, "startedAt") {
+			raw["startedAt"] = genTime(t, "startedAt").Format(time.RFC3339Nano)
+		}
+		enc, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now := positionFormatSince.Add(time.Hour)
+		latest := rapid.Bool().Draw(t, "startFromLatest")
+		st, err := resolvePosition(shardsOf(ids...), enc, latest, false, now, expiry{now: &now, retention: 24 * time.Hour})
+		if err != nil {
+			t.Fatalf("resolve %s: %v", enc, err)
+		}
+		if st.pos.ServerStartedAt != nil {
+			t.Fatalf("0.3.0's host-clock startedAt became a start anchor: %s", enc)
+		}
+		for _, id := range ids {
+			want, has := shards[id]
+			start := startFor(id, st, true, latest)
+			switch {
+			case has && want.Done:
+				if !st.pos.Shards[id].Done {
+					t.Fatalf("done shard %s is not done after resolve", id)
+				}
+			case has:
+				if start.Type != types.ShardIteratorTypeAtSequenceNumber || *start.SequenceNumber != want.SequenceNumber {
+					t.Fatalf("shard %s starts %v, want AT %s", id, start, want.SequenceNumber)
+				}
+			default:
+				if start.Type != types.ShardIteratorTypeTrimHorizon {
+					t.Fatalf("shard %s without an entry starts %s, want TRIM_HORIZON", id, start.Type)
+				}
+			}
+		}
+	})
+}
+
+// Any 0.2.2 position reads: on a one-shard stream with its shard it resumes AT
+// its record; anything else is refused with a coded error, never guessed.
+func TestV022PositionCompatProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		seq := genSequenceNumbers(t, "seq", 1)[0]
+		shard := fmt.Sprintf("shardId-%012d", rapid.IntRange(0, 3).Draw(t, "shard"))
+		enc, err := json.Marshal(legacyPosition{SequenceNumber: seq, ShardID: shard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := rapid.IntRange(1, 3).Draw(t, "listed")
+		var ids []string
+		for i := 0; i < n; i++ {
+			ids = append(ids, fmt.Sprintf("shardId-%012d", i))
+		}
+		now := time.Now()
+		st, err := resolvePosition(shardsOf(ids...), enc, rapid.Bool().Draw(t, "startFromLatest"), false, now, expiry{now: &now, retention: 24 * time.Hour})
+		switch {
+		case n > 1:
+			if errCode(err) != CodeLegacyPositionAmbiguous {
+				t.Fatalf("several shards: got %v", err)
+			}
+		case ids[0] != shard:
+			if errCode(err) != CodeLegacyPositionShardMismatch {
+				t.Fatalf("other shard: got %v", err)
+			}
+		default:
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := startFor(shard, st, true, false)
+			if start.Type != types.ShardIteratorTypeAtSequenceNumber || *start.SequenceNumber != seq {
+				t.Fatalf("resumes %v, want AT %s", start, seq)
+			}
 		}
 	})
 }
@@ -839,4 +982,158 @@ func TestPosition_V022CannotParseV1Position(t *testing.T) {
 	// every encoding path carries the guard, an empty position included
 	_, err = v022ParsePosition(newPosition().encode())
 	is.True(err != nil)
+}
+
+// opOf is one item a listener hands to Read in the continuation model: a
+// record, or a continuation number of an event that was caught up.
+type opOf struct {
+	shard string
+	seq   string
+	cont  bool
+}
+
+// TestResumeWithContinuationsProperty extends TestResumeProperty with
+// continuation numbers. Each shard has an increasing run of numbers, each one a
+// record or a continuation number (a continuation number covers every record
+// up to it). Read handles them in an interleaving that keeps each shard's
+// order, and Conduit saves the position of any record. Resuming from it, with
+// the continuation numbers verified within the retention period or not, must
+// read exactly the records of each shard that were not delivered before the
+// cut, or stop with kinesis.position_expired when a shard has only a
+// continuation number that is too old. A record at or before a shard's
+// continuation number is refused.
+func TestResumeWithContinuationsProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		verified := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+		nShards := rapid.IntRange(1, 5).Draw(t, "nShards")
+		perShard := map[string][]opOf{}
+		var ids []string
+		var total int
+		for i := 0; i < nShards; i++ {
+			id := fmt.Sprintf("shardId-%012d", i)
+			ids = append(ids, id)
+			n := rapid.IntRange(0, 10).Draw(t, "n")
+			for _, seq := range genSequenceNumbers(t, id, n) {
+				perShard[id] = append(perShard[id], opOf{shard: id, seq: seq, cont: rapid.Bool().Draw(t, "cont")})
+			}
+			total += n
+		}
+
+		next := map[string]int{}
+		var order []opOf
+		for len(order) < total {
+			var open []string
+			for _, id := range ids {
+				if next[id] < len(perShard[id]) {
+					open = append(open, id)
+				}
+			}
+			id := rapid.SampledFrom(open).Draw(t, "next shard")
+			order = append(order, perShard[id][next[id]])
+			next[id]++
+		}
+
+		// Read: positions exist only for records.
+		tr := newTracker(newPosition())
+		type saved struct {
+			at  int
+			pos opencdc.Position
+		}
+		var positions []saved
+		for i, op := range order {
+			if op.cont {
+				tr.continueAt(op.shard, op.seq, verified)
+				continue
+			}
+			arrival := verified.Add(-time.Minute)
+			if err := tr.advance(op.shard, op.seq, &arrival); err != nil {
+				t.Fatalf("advance: %v", err)
+			}
+			positions = append(positions, saved{at: i, pos: tr.encode()})
+		}
+		if len(positions) == 0 {
+			return
+		}
+		cut := positions[rapid.IntRange(0, len(positions)-1).Draw(t, "cut")]
+
+		// A record at or before a continuation number is refused.
+		d, err := decodePosition(cut.pos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id, sp := range d.pos.Shards {
+			if sp.Continuation == "" {
+				continue
+			}
+			check := newTracker(d.pos)
+			if err := check.advance(id, sp.Continuation, nil); errCode(err) != CodePositionRegression {
+				t.Fatalf("shard %s accepted record %s at its continuation number: %v", id, sp.Continuation, err)
+			}
+		}
+
+		stale := rapid.Bool().Draw(t, "stale")
+		now := verified.Add(time.Hour)
+		if stale {
+			now = verified.Add(25 * time.Hour)
+		}
+		st, err := resolvePosition(shardsOf(ids...), cut.pos, false, false, now, expiry{now: &now, retention: 24 * time.Hour})
+		if err != nil {
+			// Only a shard with a too-old continuation number and no record
+			// may stop the resume.
+			stuck := false
+			for _, sp := range d.pos.Shards {
+				stuck = stuck || (stale && sp.Continuation != "" && sp.SequenceNumber == "")
+			}
+			if !stuck || errCode(err) != CodePositionExpired {
+				t.Fatalf("resolve %s: %v", cut.pos, err)
+			}
+			return
+		}
+
+		for _, id := range ids {
+			start := startFor(id, st, true, false)
+			// A kept continuation number is where the shard resumes: it
+			// needs no record that may have aged out. One that is too old
+			// falls back AT the last record.
+			if sp := d.pos.Shards[id]; sp.Continuation != "" {
+				want := types.StartingPosition{Type: types.ShardIteratorTypeAfterSequenceNumber, SequenceNumber: aws.String(sp.Continuation)}
+				if stale {
+					want = atRecord(sp.SequenceNumber)
+				}
+				if start.Type != want.Type || *start.SequenceNumber != *want.SequenceNumber {
+					t.Fatalf("shard %s with continuation number %s (stale %v) starts %s %s", id, sp.Continuation, stale, start.Type, aws.ToString(start.SequenceNumber))
+				}
+			}
+			var from *big.Int // read the records after it; nil: all of them
+			switch start.Type {
+			case types.ShardIteratorTypeTrimHorizon:
+			case types.ShardIteratorTypeAtSequenceNumber, types.ShardIteratorTypeAfterSequenceNumber:
+				from, _ = parseSequenceNumber(*start.SequenceNumber)
+				if start.Type == types.ShardIteratorTypeAfterSequenceNumber && stale {
+					t.Fatalf("shard %s resumes after a continuation number older than the retention period", id)
+				}
+			case types.ShardIteratorTypeLatest, types.ShardIteratorTypeAtTimestamp:
+				t.Fatalf("unexpected start %s for shard %s", start.Type, id)
+			}
+			var resumed []string
+			for _, op := range perShard[id] {
+				if op.cont {
+					continue
+				}
+				n, _ := parseSequenceNumber(op.seq)
+				if from == nil || n.Cmp(from) > 0 {
+					resumed = append(resumed, op.seq)
+				}
+			}
+			var want []string
+			for _, op := range order[cut.at+1:] {
+				if op.shard == id && !op.cont {
+					want = append(want, op.seq)
+				}
+			}
+			if strings.Join(resumed, ",") != strings.Join(want, ",") {
+				t.Fatalf("shard %s resumed %v, want %v (position %s, stale %v)", id, resumed, want, cut.pos, stale)
+			}
+		}
+	})
 }

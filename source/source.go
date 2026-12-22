@@ -37,6 +37,7 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/oklog/ulid/v2"
 	cmap "github.com/orcaman/concurrent-map/v2"
+	"github.com/rs/zerolog"
 	"gopkg.in/tomb.v2"
 )
 
@@ -510,206 +511,334 @@ func (s *Source) send(ctx context.Context, item bufferItem) bool {
 // that record first (verifyResume). Otherwise the record expired, records after
 // it may have expired with it, and the listener fails with
 // kinesis.position_expired instead of reading on from wherever Kinesis chose to
-// start. A renewal after a continuation number of this process has nothing to
-// verify: the subscription that sent it was caught up a few minutes ago, so
-// nothing after it can have expired, however long the shard has been idle.
+// start. A renewal after a continuation number has no record to verify;
+// renewalFromContinuation checks its age against the retention period by
+// AWS's clock instead, so a listener that was blocked for a long time (a
+// stalled Read) falls back to its last record or fails closed.
+//
+// The shard's verified time, which its child shards are checked with, moves
+// with the arrival time of its records and, for events that show the
+// subscription caught up, with openAt, never with subAt: Kinesis keeps sending
+// caught-up events on a shard that was already closed, and a subscription that
+// started after the split says nothing about when the children's first records
+// arrived.
 //
 // start is where the shard's first subscription began, and subAt when, by
 // AWS's clock (the Date header of the SubscribeToShard response; nil when it
-// had none).
+// had none). openAt is a time, by AWS's clock and no later than subAt, at which
+// the shard was listed open (the Date of the ListShards response read before
+// subscribing); nil when it was closed or the time is unknown.
 func (s *Source) listenShard(
 	ctx context.Context,
 	shardID string,
 	eventStream *kinesis.SubscribeToShardEventStream,
 	start types.StartingPosition,
 	subAt *time.Time,
+	openAt *time.Time,
 ) error {
-	log := sdk.Logger(ctx)
-
-	// resume is where a renewed subscription starts: AT the last record handed
-	// to the buffer, AFTER the continuation number of an event without
-	// records, or where the shard started.
-	resume := start
-	// pending is the sequence number the current subscription started AT and
-	// has not delivered yet; empty when it started anywhere else.
-	pending := atSequence(start)
-	// subRecords counts the records the current subscription delivered.
-	var subRecords int
-	// lastDelivered is the sequence number of the last record handed to the
-	// buffer (nil before the first). Records of a shard are in increasing
-	// order, so anything at or below it was delivered already.
-	//
-	// It starts at the saved sequence number of the shard: a repeat of a record
-	// the saved position already covers must be dropped here, not reach Read,
-	// which refuses a shard that goes backwards (kinesis.position_regression).
-	lastDelivered, err := s.savedSequence(shardID)
+	l, err := s.newShardListener(ctx, shardID, eventStream, start, subAt, openAt)
 	if err != nil {
 		return err
 	}
-	// verifiedAt is the shard's verified time (see shardPosition): no record
-	// of the shard after the resume point, and none of its child shards,
-	// arrived before it. sent is the continuation number last handed to the
-	// buffer, with its time.
-	verifiedAt := copyTime(s.state.pos.Shards[shardID].VerifiedAt)
-	var sent sentContinuation
-
-	refresh := time.NewTimer(s.resubscribeInterval)
-	defer refresh.Stop()
-
-	resubscribe := func() error {
-		if err := eventStream.Close(); err != nil {
-			log.Err(err).Str("shardID", shardID).Msg("error closing expired stream")
-		}
-		// Keep the old stream when this fails: a nil stream would panic below.
-		next, nextAt, err := s.resubscribeShard(ctx, shardID, resume)
-		if err != nil {
-			return err
-		}
-		eventStream = next
-		subAt = nextAt
-		pending = atSequence(resume)
-		subRecords = 0
-		if !refresh.Stop() {
-			select {
-			case <-refresh.C:
-			default:
-			}
-		}
-		refresh.Reset(s.resubscribeInterval)
-		return nil
-	}
-
-	// stopped reports whether the source is shutting down. Teardown cancels
-	// the Open ctx, which also ends the event stream, so errors seen while
-	// stopping are not failures.
-	stopped := func() bool {
-		select {
-		case <-s.tomb.Dying():
-			return true
-		default:
-			return ctx.Err() != nil
-		}
-	}
-
-	// renew resubscribes the shard. A failure while the source is stopping is
-	// not an error; the next loop iteration sees the shutdown signal.
-	renew := func() error {
-		if err := resubscribe(); err != nil && !stopped() {
-			return fmt.Errorf("error resubscribing to shard %s: %w", shardID, err)
-		}
-		return nil
-	}
+	defer l.refresh.Stop()
 
 	for {
 		select {
-		case event, ok := <-eventStream.Events():
+		case event, ok := <-l.stream.Events():
 			if !ok || event == nil {
-				// the subscription ended
-				finished, err := s.onStreamEnded(ctx, shardID, eventStream, resume, pending, subRecords, verifiedAt, stopped)
-				if err != nil || finished {
-					return err
-				}
-				if err := renew(); err != nil {
+				done, err := l.streamEnded()
+				if err != nil || done {
 					return err
 				}
 				continue
 			}
-
-			subsEvent, ok := event.(*types.SubscribeToShardEventStreamMemberSubscribeToShardEvent)
-			if !ok {
-				return fmt.Errorf("invalid received event, got %v", event)
-			}
-
-			eventValue := subsEvent.Value
-			records := eventValue.Records
-			for _, r := range records {
-				verifiedAt = laterOf(verifiedAt, r.ApproximateArrivalTimestamp)
-			}
-
-			if pending != "" && len(records) > 0 {
-				if records, err = verifiedRecords(shardID, pending, records); err != nil {
-					return err
-				}
-				pending = ""
-			}
-
-			items, repeated, err := newItems(toItems(records, s.config.StreamName, shardID), &lastDelivered)
-			if err != nil {
-				return fmt.Errorf("shard %s: %w", shardID, err)
-			}
-			if repeated > 0 {
-				log.Warn().Str("shardID", shardID).Int("records", repeated).
-					Msg("Kinesis sent records of this shard again, ignoring them")
-			}
-			for _, item := range items {
-				if !s.send(ctx, item) {
-					return nil
-				}
-			}
-			if len(items) > 0 {
-				log.Trace().Msg("sent all records")
-			}
-			subRecords += len(items)
-
-			// The last record handed to the buffer is the exact resume point,
-			// and a renewal starts AT it so that it can be verified again.
-			// An event without records that Kinesis sent while caught up with
-			// the shard moves the resume point to its continuation number
-			// instead (caughtUp), so an idle shard, whose last record may age
-			// out of the stream, renews without depending on that record.
-			switch {
-			case len(items) > 0:
-				// guard: renew-at-last-record tests=TestSource_RenewalDetectsClampedSequenceNumber
-				resume = atRecord(items[len(items)-1].seq)
-			case upToDate(eventValue, pending):
-				// Nothing of the shard after the resume point existed when
-				// the event was sent, which was after the subscription
-				// started: what comes later arrives after subAt, and so do
-				// the records of a child shard (the shard was still open).
-				verifiedAt = laterOf(verifiedAt, subAt)
-				if !continuationUsable(eventValue.ContinuationSequenceNumber, lastDelivered) {
-					break
-				}
-				// guard: renew-after-continuation tests=TestSource_IdleRenewalFromContinuation
-				resume = types.StartingPosition{
-					Type:           types.ShardIteratorTypeAfterSequenceNumber,
-					SequenceNumber: eventValue.ContinuationSequenceNumber,
-				}
-				if !s.sendContinuation(ctx, shardID, aws.ToString(eventValue.ContinuationSequenceNumber), subAt, &sent) {
-					return nil
-				}
-			}
-
-			// Kinesis lists the child shards in the last event of a closed
-			// shard.
-			if len(eventValue.ChildShards) > 0 {
-				// guard: resume-record-before-close tests=TestListenShard_ResumeRecordMissingAtShardEnd
-				if pending != "" {
-					return resumeGapError(shardID, pending, "")
-				}
-				return s.finishShard(ctx, shardID, eventStream, verifiedAt)
+			done, err := l.handle(event)
+			if err != nil || done {
+				return err
 			}
 		case <-s.tomb.Dying():
-			log.Debug().Msg("tomb kill called, exiting listener goroutine")
+			l.log.Debug().Msg("tomb kill called, exiting listener goroutine")
 			return nil
 		case <-ctx.Done():
-			log.Debug().Msg("context done, exiting listener goroutine")
+			l.log.Debug().Msg("context done, exiting listener goroutine")
 			return nil
-		case <-refresh.C:
+		case <-l.refresh.C:
 			// refresh the subscription before Kinesis ends it
-			if err := renew(); err != nil {
+			if err := l.renew(l.check()); err != nil {
 				return err
 			}
 		}
 	}
 }
 
+// shardListener is the state of one listenShard goroutine.
+type shardListener struct {
+	s       *Source
+	ctx     context.Context //nolint:containedctx // the listener goroutine's context, as listenShard got it
+	log     *zerolog.Logger
+	shardID string
+	stream  *kinesis.SubscribeToShardEventStream
+	refresh *time.Timer
+
+	// subAt is when the current subscription started, by AWS's clock, and
+	// openAt when the shard was last listed open before it (see listenShard).
+	// nextOpenAt is that time for the next subscription, from check.
+	subAt, openAt, nextOpenAt *time.Time
+
+	// resume is where a renewed subscription starts: AT the last record
+	// handed to the buffer, AFTER the continuation number of an event without
+	// records, or where the shard started.
+	resume types.StartingPosition
+	// resumeCont is whether resume is a continuation number, and contAt the
+	// AWS time that vouches for it: every record after it arrived after
+	// contAt. Renewals check contAt against the retention period.
+	resumeCont bool
+	contAt     *time.Time
+	// pending is the sequence number the current subscription started AT and
+	// has not delivered yet; empty when it started anywhere else.
+	pending string
+	// subRecords counts the records the current subscription delivered.
+	subRecords int
+	// lastDelivered is the sequence number of the last record handed to the
+	// buffer (nil before the first). Records of a shard are in increasing
+	// order, so anything at or below it was delivered already.
+	//
+	// It starts at the saved sequence number of the shard: a repeat of a
+	// record the saved position already covers must be dropped here, not
+	// reach Read, which refuses a shard that goes backwards
+	// (kinesis.position_regression).
+	lastDelivered *big.Int
+	// verifiedAt is the shard's verified time (see shardPosition): no record
+	// of the shard after the resume point, and none of its child shards,
+	// arrived before it.
+	verifiedAt *time.Time
+	// sent is the continuation number last handed to the buffer, with its
+	// time.
+	sent sentContinuation
+}
+
+func (s *Source) newShardListener(
+	ctx context.Context,
+	shardID string,
+	eventStream *kinesis.SubscribeToShardEventStream,
+	start types.StartingPosition,
+	subAt, openAt *time.Time,
+) (*shardListener, error) {
+	lastDelivered, err := s.savedSequence(shardID)
+	if err != nil {
+		return nil, err
+	}
+	resumeCont, contAt := s.continuationStart(shardID, start)
+	return &shardListener{
+		s:             s,
+		ctx:           ctx,
+		log:           sdk.Logger(ctx),
+		shardID:       shardID,
+		stream:        eventStream,
+		refresh:       time.NewTimer(s.resubscribeInterval),
+		subAt:         subAt,
+		openAt:        openAt,
+		resume:        start,
+		resumeCont:    resumeCont,
+		contAt:        contAt,
+		pending:       atSequence(start),
+		lastDelivered: lastDelivered,
+		verifiedAt:    copyTime(s.state.pos.Shards[shardID].VerifiedAt),
+	}, nil
+}
+
+// stopped reports whether the source is shutting down. Teardown cancels the
+// Open ctx, which also ends the event stream, so errors seen while stopping
+// are not failures.
+func (l *shardListener) stopped() bool {
+	select {
+	case <-l.s.tomb.Dying():
+		return true
+	default:
+		return l.ctx.Err() != nil
+	}
+}
+
+// check lists the shards before a renewal. It checks a continuation number
+// resume point against the retention period (renewalFromContinuation), falling
+// back AT the last record handed to the buffer when it is too old, and sets
+// nextOpenAt to the time at which the shard was listed open (nil when it was
+// not).
+func (l *shardListener) check() error {
+	l.nextOpenAt = nil
+	listing, now, err := l.s.listShardsWithTime(l.ctx)
+	if err != nil {
+		return fmt.Errorf("error listing shards: %w", err)
+	}
+	if l.resumeCont {
+		next, err := renewalFromContinuation(l.shardID, l.resume, l.contAt, l.lastDelivered, now, l.s.retention)
+		if err != nil {
+			return err
+		}
+		if next.Type != l.resume.Type {
+			l.log.Warn().Str("shardID", l.shardID).Str("continuationSequenceNumber", aws.ToString(l.resume.SequenceNumber)).
+				Msg("the continuation number is too old to renew after; renewing at the last record, which the subscription verifies")
+			l.resume = next
+			l.pending = atSequence(next)
+			l.resumeCont, l.contAt = false, nil
+		}
+	}
+	if now != nil && shardOpen(listing, l.shardID) {
+		l.nextOpenAt = now
+	}
+	return nil
+}
+
+// renew resubscribes the shard with the result of check. A failure while the
+// source is stopping is not an error; the next loop iteration sees the
+// shutdown signal.
+func (l *shardListener) renew(err error) error {
+	if err == nil {
+		err = l.resubscribe()
+	}
+	if err != nil && !l.stopped() {
+		return fmt.Errorf("error resubscribing to shard %s: %w", l.shardID, err)
+	}
+	return nil
+}
+
+func (l *shardListener) resubscribe() error {
+	if err := l.stream.Close(); err != nil {
+		l.log.Err(err).Str("shardID", l.shardID).Msg("error closing expired stream")
+	}
+	// Keep the old stream when this fails: a nil stream would panic in the
+	// loop.
+	next, nextAt, err := l.s.resubscribeShard(l.ctx, l.shardID, l.resume)
+	if err != nil {
+		return err
+	}
+	l.stream = next
+	l.subAt = nextAt
+	l.openAt = l.nextOpenAt
+	l.pending = atSequence(l.resume)
+	l.subRecords = 0
+	if !l.refresh.Stop() {
+		select {
+		case <-l.refresh.C:
+		default:
+		}
+	}
+	l.refresh.Reset(l.s.resubscribeInterval)
+	return nil
+}
+
+// streamEnded handles the end of the current subscription: it checks the
+// resume point before onStreamEnded looks for records after it, then renews.
+// It reports done when the listener is finished.
+func (l *shardListener) streamEnded() (bool, error) {
+	if err := l.check(); err != nil {
+		if l.stopped() {
+			return true, nil
+		}
+		return true, fmt.Errorf("error resubscribing to shard %s: %w", l.shardID, err)
+	}
+	finished, err := l.s.onStreamEnded(l.ctx, l.shardID, l.stream, l.resume, l.pending, l.subRecords, l.verifiedAt, l.stopped)
+	if err != nil || finished {
+		return true, err
+	}
+	return false, l.renew(nil)
+}
+
+// handle handles one event of the subscription. It reports done when the
+// listener is finished.
+func (l *shardListener) handle(event types.SubscribeToShardEventStream) (bool, error) {
+	subsEvent, ok := event.(*types.SubscribeToShardEventStreamMemberSubscribeToShardEvent)
+	if !ok {
+		return true, fmt.Errorf("invalid received event, got %v", event)
+	}
+
+	eventValue := subsEvent.Value
+	records := eventValue.Records
+	for _, r := range records {
+		l.verifiedAt = laterOf(l.verifiedAt, r.ApproximateArrivalTimestamp)
+	}
+
+	if l.pending != "" && len(records) > 0 {
+		var err error
+		if records, err = verifiedRecords(l.shardID, l.pending, records); err != nil {
+			return true, err
+		}
+		l.pending = ""
+	}
+
+	items, repeated, err := newItems(toItems(records, l.s.config.StreamName, l.shardID), &l.lastDelivered)
+	if err != nil {
+		return true, fmt.Errorf("shard %s: %w", l.shardID, err)
+	}
+	if repeated > 0 {
+		l.log.Warn().Str("shardID", l.shardID).Int("records", repeated).
+			Msg("Kinesis sent records of this shard again, ignoring them")
+	}
+	for _, item := range items {
+		if !l.s.send(l.ctx, item) {
+			return true, nil
+		}
+	}
+	if len(items) > 0 {
+		l.log.Trace().Msg("sent all records")
+	}
+	l.subRecords += len(items)
+
+	// The last record handed to the buffer is the exact resume point, and a
+	// renewal starts AT it so that it can be verified again. An event without
+	// records that Kinesis sent while caught up with the shard moves the
+	// resume point to its continuation number instead (caughtUp), so an idle
+	// shard, whose last record may age out of the stream, renews without
+	// depending on that record.
+	switch {
+	case len(items) > 0:
+		// guard: renew-at-last-record tests=TestSource_RenewalDetectsClampedSequenceNumber
+		l.resume = atRecord(items[len(items)-1].seq)
+		l.resumeCont, l.contAt = false, nil
+	case upToDate(eventValue, l.pending):
+		// Nothing of the shard after the resume point existed when the event
+		// was sent, which was after the subscription started: what comes
+		// later arrives after subAt. The records of a child shard arrive
+		// after the shard closed, which is after openAt, when it was listed
+		// open.
+		l.verifiedAt = laterOf(l.verifiedAt, l.openAt)
+		if !continuationUsable(eventValue.ContinuationSequenceNumber, l.lastDelivered) {
+			break
+		}
+		// guard: renew-after-continuation tests=TestSource_IdleRenewalFromContinuation
+		l.resume = types.StartingPosition{
+			Type:           types.ShardIteratorTypeAfterSequenceNumber,
+			SequenceNumber: eventValue.ContinuationSequenceNumber,
+		}
+		l.resumeCont, l.contAt = true, laterOf(copyTime(l.openAt), l.subAt)
+		if !l.s.sendContinuation(l.ctx, l.shardID, aws.ToString(eventValue.ContinuationSequenceNumber), l.openAt, &l.sent) {
+			return true, nil
+		}
+	}
+
+	// Kinesis lists the child shards in the last event of a closed shard.
+	if len(eventValue.ChildShards) > 0 {
+		// guard: resume-record-before-close tests=TestListenShard_ResumeRecordMissingAtShardEnd
+		if l.pending != "" {
+			return true, resumeGapError(l.shardID, l.pending, "")
+		}
+		return true, l.s.finishShard(l.ctx, l.shardID, l.stream, l.verifiedAt)
+	}
+	return false, nil
+}
+
 // upToDate reports whether an event shows that the subscription has read
 // everything the shard has: it has no records, Kinesis says the subscription
 // is not behind the shard (MillisBehindLatest 0), and the subscription has no
-// unverified resume record (pending).
+// unverified resume record (pending). The final event of a closed shard (the
+// one with ChildShards) is never up to date: the shard is closed, and the
+// event says nothing about the time of its children's records.
 func upToDate(ev types.SubscribeToShardEvent, pending string) bool {
 	if pending != "" || len(ev.Records) > 0 {
+		return false
+	}
+	// guard: final-event-not-up-to-date tests=TestListenShard_FinalEventKeepsParentTime|TestCaughtUp
+	if len(ev.ChildShards) > 0 {
 		return false
 	}
 	// guard: continuation-up-to-date tests=TestCaughtUp|TestListenShard_ContinuationOnlyWhenCaughtUp
@@ -746,9 +875,9 @@ type sentContinuation struct {
 }
 
 // sendContinuation hands a continuation number to the buffer, so that it is
-// saved with the position and a restart can resume there too. Without the
-// subscription's time (subAt) it could not be checked against the retention
-// period then, so it is not saved. A number and time that were sent already
+// saved with the position and a restart can resume there too. Without a time
+// at which the shard was listed open (subAt here, openAt in listenShard) it
+// could not be checked against the retention period then, so it is not saved. A number and time that were sent already
 // are not sent again. It reports false when the source is shutting down.
 func (s *Source) sendContinuation(ctx context.Context, shardID, cont string, subAt *time.Time, sent *sentContinuation) bool {
 	if subAt == nil || (cont == sent.cont && sent.at != nil && sent.at.Equal(*subAt)) {
@@ -759,6 +888,29 @@ func (s *Source) sendContinuation(ctx context.Context, shardID, cont string, sub
 	}
 	*sent = sentContinuation{cont: cont, at: copyTime(subAt)}
 	return true
+}
+
+// continuationStart reports whether a listener starts after the shard's saved
+// continuation number (resolvePosition chose it), and the saved time that
+// vouches for it.
+func (s *Source) continuationStart(shardID string, start types.StartingPosition) (bool, *time.Time) {
+	sp := s.state.pos.Shards[shardID]
+	if start.Type != types.ShardIteratorTypeAfterSequenceNumber || sp.Continuation == "" ||
+		aws.ToString(start.SequenceNumber) != sp.Continuation {
+		return false, nil
+	}
+	return true, copyTime(sp.VerifiedAt)
+}
+
+// shardOpen reports whether the listing has the shard and shows it open (no
+// ending sequence number).
+func shardOpen(listing []types.Shard, shardID string) bool {
+	for _, sh := range listing {
+		if aws.ToString(sh.ShardId) == shardID {
+			return sh.SequenceNumberRange == nil || sh.SequenceNumberRange.EndingSequenceNumber == nil
+		}
+	}
+	return false
 }
 
 // dropThrough drops the leading records whose sequence number is not above seq,
@@ -1074,7 +1226,11 @@ func (s *Source) startReady(ctx context.Context, listing []types.Shard, initial 
 		if err := s.checkStart(sh, initial, exp); err != nil {
 			return err
 		}
-		if err := s.startShard(ctx, id, startFor(id, s.state, initial, s.config.StartFromLatest)); err != nil {
+		var openAt *time.Time
+		if serverNow != nil && shardOpen(listing, id) {
+			openAt = serverNow
+		}
+		if err := s.startShard(ctx, id, startFor(id, s.state, initial, s.config.StartFromLatest), openAt); err != nil {
 			return err
 		}
 	}
@@ -1131,8 +1287,9 @@ func (s *Source) parentVerifiedAt(id string) *time.Time {
 	return s.state.pos.Shards[id].VerifiedAt
 }
 
-// startShard subscribes to a shard and starts its listener.
-func (s *Source) startShard(ctx context.Context, shardID string, start types.StartingPosition) error {
+// startShard subscribes to a shard and starts its listener. openAt is when the
+// shard was listed open (see listenShard).
+func (s *Source) startShard(ctx context.Context, shardID string, start types.StartingPosition, openAt *time.Time) error {
 	shardClient, err := common.NewClient(ctx, s.httpClient, s.config.Config)
 	if err != nil {
 		return fmt.Errorf("failed to create client for shard %s: %w", shardID, err)
@@ -1166,7 +1323,7 @@ func (s *Source) startShard(ctx context.Context, shardID string, start types.Sta
 	s.launched = true
 	s.mu.Unlock()
 	s.tomb.Go(func() error {
-		return s.listenShard(ctx, shardID, stream, start, subAt)
+		return s.listenShard(ctx, shardID, stream, start, subAt, openAt)
 	})
 	return nil
 }

@@ -145,11 +145,15 @@ func (e *PositionError) Error() string {
 func (e *PositionError) Unwrap() error { return e.Err }
 
 // resetFix is the recovery text shared by the errors that cannot be repaired
-// from inside the connector.
-const resetFix = "discard the saved position of this pipeline (recreate the pipeline, or reset the source's position) " +
-	"and choose where to start: startFromLatest=false re-reads the stream from the oldest retained record " +
-	"(records already delivered are delivered again), startFromLatest=true starts at the tip " +
-	"(records written while the pipeline was stopped are not read)"
+// from inside the connector. The way out depends on startFromLatest: Conduit
+// calls LifecycleOnCreated only for a new connector, so a reset of the
+// position alone leaves a startFromLatest=true source with no position and no
+// first-run signal, which it refuses (kinesis.start_position_lost).
+const resetFix = "discard the saved position and choose where to start. With startFromLatest=false: reset the source's " +
+	"position (or recreate the pipeline); it re-reads the stream from the oldest retained record, and records already delivered " +
+	"are delivered again. With startFromLatest=true a reset of the position alone fails with kinesis.start_position_lost: " +
+	"either recreate the source connector, which then starts at the tip and does not read the records written while the " +
+	"pipeline was stopped, or set startFromLatest=false and reset the position"
 
 // legacyPosition is the version 0.2.x position. It is still the record key,
 // which identifies a record by its shard and sequence number.
@@ -705,6 +709,23 @@ func checkRetained(shardID string, start types.StartingPosition, since time.Time
 }
 
 func retentionError(shardID string, start types.StartingPosition, since, kept time.Time, exp expiry) error {
+	if since.Equal(positionFormatSince) {
+		// No AWS time in the position: it was written by connector 0.3.0
+		// (or by a first start that got no Date header). The pipeline may
+		// have run without a stop; what is missing is a time to check with.
+		return &PositionError{
+			Code:       CodePositionExpired,
+			ConfigPath: configPathStream,
+			Detail: fmt.Sprintf("shard %s has no progress in the saved position and starts at %s; the position carries no AWS "+
+				"time (it was written by connector 0.3.0, or on a first start whose response had no Date header), so the only known "+
+				"bound on the records it has to read is %s, when this position format was introduced, and the stream only keeps "+
+				"records that arrived since about %s (retention period %s); whether some expired before they were read cannot be "+
+				"shown", shardID, describeStart(start), since.UTC().Format(time.RFC3339),
+				kept.Add(-expiryMargin).UTC().Format(time.RFC3339), exp.retention),
+			Fix: "this does not mean the pipeline was stopped; a position saved by this version carries the time, so it does not " +
+				"recur after the reset: " + resetFix,
+		}
+	}
 	return &PositionError{
 		Code:       CodePositionExpired,
 		ConfigPath: configPathStream,
@@ -713,6 +734,47 @@ func retentionError(shardID string, start types.StartingPosition, since, kept ti
 			"have expired before they were read", shardID, describeStart(start), since.UTC().Format(time.RFC3339),
 			kept.Add(-expiryMargin).UTC().Format(time.RFC3339), exp.retention),
 		Fix: "this happens when the pipeline was stopped for longer than the stream's retention period; " + resetFix,
+	}
+}
+
+// renewalFromContinuation decides where a listener renews a subscription
+// whose resume point is a continuation number (resume, AFTER it), verified at
+// contAt by AWS's clock. A continuation number has no record to verify a
+// subscription with, so its age is the only proof that nothing after it
+// expired: it is used while contAt is within the retention period of now (the
+// Date of a ListShards response), with expiryMargin to spare. Otherwise the
+// renewal falls back AT the last record handed to the buffer (last), which the
+// subscription verifies, and without one it fails closed.
+//
+// Invariant 3: a listener that was blocked for longer than the retention
+// period (a stalled Read) cannot renew after an expired continuation number,
+// which Kinesis would serve from its oldest record without an error.
+func renewalFromContinuation(shardID string, resume types.StartingPosition, contAt *time.Time, last *big.Int, now *time.Time, retention time.Duration) (types.StartingPosition, error) {
+	exp := expiry{now: now, retention: retention}
+	kept, err := exp.keptSince()
+	// guard: renew-continuation-within-retention tests=TestRenewalFromContinuation|TestListenShard_StalledRenewalFromContinuation
+	if err == nil && contAt != nil && !contAt.Before(kept) {
+		return resume, nil
+	}
+	if last != nil {
+		return atRecord(last.String()), nil
+	}
+	if err != nil {
+		return types.StartingPosition{}, err
+	}
+	verified := "an unknown time"
+	if contAt != nil {
+		verified = contAt.UTC().Format(time.RFC3339)
+	}
+	return types.StartingPosition{}, &PositionError{
+		Code:       CodePositionExpired,
+		ConfigPath: configPathStream,
+		Detail: fmt.Sprintf("shard %s renews after continuation sequence number %s, verified at %s, which is older than what the "+
+			"stream still holds (records that arrived since about %s, retention period %s), and it has no record to resume at; "+
+			"records written after it may have expired before they were read", shardID, aws.ToString(resume.SequenceNumber),
+			verified, kept.Add(-expiryMargin).UTC().Format(time.RFC3339), retention),
+		Fix: "this happens when the destination stopped acknowledging records, so the source could not hand on what it read, " +
+			"for longer than the stream's retention period; " + resetFix,
 	}
 }
 

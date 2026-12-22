@@ -75,6 +75,13 @@ func startListenerAt(t *testing.T, state position, start types.StartingPosition)
 // started at.
 func startListenerSub(t *testing.T, state position, start types.StartingPosition, subAt *time.Time) (*Source, *fakeEvents) {
 	t.Helper()
+	return startListenerOpen(t, state, start, subAt, subAt)
+}
+
+// startListenerOpen starts a listener whose subscription started at subAt and
+// whose shard was listed open at openAt (nil: closed or unknown).
+func startListenerOpen(t *testing.T, state position, start types.StartingPosition, subAt, openAt *time.Time) (*Source, *fakeEvents) {
+	t.Helper()
 	s := newSource()
 	s.state = resumeState{pos: state}
 	s.trk = newTracker(state)
@@ -85,7 +92,7 @@ func startListenerSub(t *testing.T, state position, start types.StartingPosition
 		es.Reader = feed
 	})
 	s.tomb.Go(func() error {
-		return s.listenShard(ctx, "s-0", stream, start, subAt)
+		return s.listenShard(ctx, "s-0", stream, start, subAt, openAt)
 	})
 	t.Cleanup(func() {
 		s.tomb.Kill(nil)
@@ -203,8 +210,18 @@ func TestListenShard_ResumeRecordMissingAtShardEnd(t *testing.T) {
 // records (sequence numbers) and then the end of a closed shard.
 func fakeKinesis(t *testing.T, records []string) *kinesis.Client {
 	t.Helper()
+	return fakeKinesisAt(t, records, nil, `{"Shards":[]}`)
+}
+
+// fakeKinesisAt is fakeKinesis with a Date header (date; the real time when
+// nil) and a ListShards response body.
+func fakeKinesisAt(t *testing.T, records []string, date *time.Time, listShards string) *kinesis.Client {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		if date != nil {
+			w.Header().Set("Date", date.UTC().Format(http.TimeFormat))
+		}
 		switch target := r.Header.Get("X-Amz-Target"); {
 		case strings.HasSuffix(target, ".GetShardIterator"):
 			_, _ = io.WriteString(w, `{"ShardIterator":"it-1"}`)
@@ -215,7 +232,7 @@ func fakeKinesis(t *testing.T, records []string) *kinesis.Client {
 			}
 			_, _ = io.WriteString(w, `{"Records":[`+strings.Join(recs, ",")+`],"MillisBehindLatest":0}`)
 		case strings.HasSuffix(target, ".ListShards"):
-			_, _ = io.WriteString(w, `{"Shards":[]}`)
+			_, _ = io.WriteString(w, listShards)
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"__type":"InvalidArgumentException","message":"unexpected `+target+`"}`)
@@ -347,4 +364,113 @@ func TestCaughtUp(t *testing.T) {
 	is.True(!caughtUp(ev("150", aws.Int64(0)), "100", last))     // resume record not verified yet
 	is.True(!caughtUp(ev("99", aws.Int64(0)), "", last))         // behind the last record
 	is.True(!caughtUp(ev("0", aws.Int64(0)), "", nil))           // localstack's "0"
+	final := ev("150", aws.Int64(0))
+	final.ChildShards = []types.ChildShard{{ShardId: aws.String("s-1")}}
+	is.True(!upToDate(final, "")) // the final event of a closed shard
+}
+
+// openShardS0 is a ListShards response with shard s-0 open.
+const openShardS0 = `{"Shards":[{"ShardId":"s-0","HashKeyRange":{"StartingHashKey":"0","EndingHashKey":"1"},` +
+	`"SequenceNumberRange":{"StartingSequenceNumber":"1"}}]}`
+
+func TestRenewalFromContinuation(t *testing.T) {
+	is := is.New(t)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	after := types.StartingPosition{Type: types.ShardIteratorTypeAfterSequenceNumber, SequenceNumber: aws.String("150")}
+	fresh := now.Add(-23 * time.Hour)
+	stale := now.Add(-24*time.Hour + time.Minute) // inside the 5-minute margin
+	last := big.NewInt(100)
+
+	got, err := renewalFromContinuation("s-0", after, &fresh, last, &now, 24*time.Hour)
+	is.NoErr(err)
+	is.Equal(got, after)
+
+	// too old: renew AT the last record, which the subscription verifies
+	got, err = renewalFromContinuation("s-0", after, &stale, last, &now, 24*time.Hour)
+	is.NoErr(err)
+	is.Equal(got, atRecord("100"))
+	// no time to check with: the same
+	got, err = renewalFromContinuation("s-0", after, &fresh, last, nil, 24*time.Hour)
+	is.NoErr(err)
+	is.Equal(got, atRecord("100"))
+	got, err = renewalFromContinuation("s-0", after, nil, last, &now, 24*time.Hour)
+	is.NoErr(err)
+	is.Equal(got, atRecord("100"))
+
+	// and without a record to fall back to, stop
+	_, err = renewalFromContinuation("s-0", after, &stale, nil, &now, 24*time.Hour)
+	is.Equal(errCode(err), CodePositionExpired)
+	_, err = renewalFromContinuation("s-0", after, nil, nil, &now, 24*time.Hour)
+	is.Equal(errCode(err), CodePositionExpired)
+	_, err = renewalFromContinuation("s-0", after, &fresh, nil, nil, 24*time.Hour)
+	is.Equal(errCode(err), CodeServerTimeUnavailable)
+}
+
+// A listener moved its resume point to a continuation number, then could not
+// hand anything on for longer than the retention period (a stalled Read).
+// When its subscription ends, Kinesis's clock (the ListShards Date) shows the
+// continuation number is too old: records after it may have expired, and
+// Kinesis would serve a subscription after it from its oldest record without
+// an error. With no record to fall back to, the listener fails closed.
+func TestListenShard_StalledRenewalFromContinuation(t *testing.T) {
+	is := is.New(t)
+	subAt := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	later := subAt.Add(25 * time.Hour)
+	s, feed := startListenerSub(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt)
+	s.client = fakeKinesisAt(t, nil, &later, openShardS0)
+	s.retention = 24 * time.Hour
+
+	feed.ch <- emptyEvent("150", 0) // caught up: resume after 150
+	drainBuffer(t, s)
+	is.Equal(s.trk.pos.Shards["s-0"].Continuation, "150")
+
+	close(feed.ch) // the subscription ends, 25 hours later by AWS's clock
+	_, err := readWithin(t, s)
+	is.Equal(errCode(err), CodePositionExpired)
+}
+
+// The final event of a closed shard (ChildShards, MillisBehindLatest 0) of a
+// subscription that started after the split must not move the shard's
+// verified time, which its child shards are checked with, to the
+// subscription's start: the children's records arrived before that.
+func TestListenShard_FinalEventKeepsParentTime(t *testing.T) {
+	is := is.New(t)
+	lastArrival := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	subAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	saved := newPosition()
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &lastArrival}
+	s, feed := startListenerSub(t, saved, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt)
+	s.client = fakeKinesis(t, nil)
+
+	final := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
+	final.Value.ChildShards = []types.ChildShard{{ShardId: aws.String("s-1"), ParentShards: []string{"s-0"}}}
+	final.Value.MillisBehindLatest = aws.Int64(0)
+	feed.ch <- final
+	drainBuffer(t, s)
+	is.True(s.trk.pos.Shards["s-0"].Done)
+	is.Equal(*s.parentVerifiedAt("s-0"), lastArrival)
+}
+
+// Kinesis sends caught-up events (MillisBehindLatest 0) on a shard that was
+// already closed, until its final event; seen on AWS, us-west-1, 2026-12-21
+// (see the PR). For a subscription that started after the shard was listed
+// closed (openAt nil) they say nothing about the children's records: the
+// shard's verified time stays at its last record, and no continuation number
+// is saved.
+func TestListenShard_ClosedShardCaughtUpKeepsTime(t *testing.T) {
+	is := is.New(t)
+	lastArrival := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	subAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	saved := newPosition()
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &lastArrival}
+	s, feed := startListenerOpen(t, saved, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt, nil)
+	s.client = fakeKinesis(t, nil)
+
+	feed.ch <- emptyEvent("150", 0)
+	drainBuffer(t, s)
+	is.Equal(s.trk.pos.Shards["s-0"].Continuation, "")
+
+	feed.ch <- childShardsEvent()
+	drainBuffer(t, s)
+	is.Equal(*s.parentVerifiedAt("s-0"), lastArrival)
 }
