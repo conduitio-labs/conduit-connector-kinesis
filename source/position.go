@@ -872,11 +872,11 @@ func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
 // ahead makes verifiedAt late and lets an expired continuation number pass the
 // retention check. Neither can be told from a correct clock by itself, but
 // when the two clocks disagree beyond the margin at least one is wrong, and
-// which one cannot be known: fail closed. What remains is both wrong in the
-// same direction by the same amount.
+// which one cannot be known: fail closed. What remains is both wrong while
+// within anchorMargin of each other.
 func checkClockSkew(hostNow, serverNow time.Time) error {
 	diff := hostNow.Sub(serverNow)
-	// guard: clock-skew tests=TestCheckClockSkew|TestListShardsWithTime_ClockSkew|TestSource_ClockSkewFailsClosed
+	// guard: clock-skew tests=TestCheckClockSkew|TestListShardsWithTime_ClockSkew|TestResubscribeShard_SubscribeDateSkew|TestSource_ClockSkewFailsClosed
 	if diff > anchorMargin || diff < -anchorMargin {
 		ahead := "the host clock is ahead of the Date header"
 		if diff < 0 {

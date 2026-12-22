@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
+	"github.com/aws/smithy-go/eventstream"
 	"github.com/conduitio-labs/conduit-connector-kinesis/common"
 	"github.com/matryer/is"
 	"gopkg.in/tomb.v2"
@@ -587,4 +588,82 @@ func TestListenShard_RenewalClockSkew(t *testing.T) {
 	close(feed.ch) // the subscription ends; the renewal lists the shards
 	_, err := readWithin(t, s)
 	is.Equal(errCode(err), CodeClockSkew)
+}
+
+// fakeSubscribe is a Kinesis client whose ListShards answers with listDate and
+// whose SubscribeToShard answers with subDate and an empty event stream.
+func fakeSubscribe(t *testing.T, listDate, subDate time.Time) *kinesis.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch target := r.Header.Get("X-Amz-Target"); {
+		case strings.HasSuffix(target, ".ListShards"):
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			w.Header().Set("Date", listDate.UTC().Format(http.TimeFormat))
+			_, _ = io.WriteString(w, openShardS0)
+		case strings.HasSuffix(target, ".SubscribeToShard"):
+			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+			w.Header().Set("Date", subDate.UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusOK)
+			// The initial response the SDK reads before it returns.
+			msg := eventstream.Message{Payload: []byte("{}")}
+			msg.Headers.Set(":message-type", eventstream.StringValue("event"))
+			msg.Headers.Set(":event-type", eventstream.StringValue("initial-response"))
+			msg.Headers.Set(":content-type", eventstream.StringValue("application/x-amz-json-1.1"))
+			_ = eventstream.NewEncoder().Encode(w, msg)
+		default:
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"__type":"InvalidArgumentException","message":"unexpected `+target+`"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client, err := common.NewClient(context.Background(), srv.Client(), common.Config{
+		AWSRegion:          "us-east-1",
+		AWSAccessKeyID:     "accesskeymock",
+		AWSSecretAccessKey: "accesssecretmock",
+		AWSURL:             srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// A SubscribeToShard response whose Date header is skewed while the ListShards
+// Date is within the margin: subAt is the time the renewal check takes AWS's
+// clock from, so the subscription is refused on its own Date.
+func TestResubscribeShard_SubscribeDateSkew(t *testing.T) {
+	host := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		subDate time.Time
+		want    string
+	}{
+		{"host ahead", host.Add(-10 * time.Minute), CodeClockSkew},
+		{"Date ahead", host.Add(10 * time.Minute), CodeClockSkew},
+		{"within margin", host.Add(4 * time.Minute), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			s := newSource()
+			s.now = func() time.Time { return host }
+			client := fakeSubscribe(t, host, tc.subDate)
+			s.client = client
+			s.shardClients = map[string]*kinesis.Client{"s-0": client}
+			s.consumerARN = aws.String("arn:aws:kinesis:us-east-1:000000000000:stream/s/consumer/c:1")
+
+			// ListShards is in range.
+			_, listAt, err := s.listShardsWithTime(context.Background())
+			is.NoErr(err)
+			is.Equal(*listAt, host)
+
+			stream, subAt, err := s.resubscribeShard(context.Background(), "s-0", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon})
+			is.Equal(errCode(err), tc.want)
+			if tc.want == "" {
+				is.NoErr(err)
+				is.Equal(*subAt, tc.subDate)
+				_ = stream.Close()
+			}
+		})
+	}
 }
