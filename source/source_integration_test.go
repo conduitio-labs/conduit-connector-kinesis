@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,6 +99,14 @@ func TestSource_TeardownAfterFailedOpenDeregistersConsumer(t *testing.T) {
 }
 
 // Renewing the subscriptions must not skip records written in between.
+//
+// The test waits until every record was read, not for a fixed time: on
+// localstack a record can take long to be served (its subscriptions poll
+// GetRecords), and a slow record is not a lost one. What would be a loss is
+// the source starting a subscription past a record it had not delivered; the
+// transport records every subscription's starting point, and the test checks
+// that none passed a record that was still missing. The cap only bounds a run
+// that localstack stalls.
 func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	is := is.New(t)
@@ -107,8 +116,10 @@ func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 	defer cleanup()
 	client := testutils.NewTestClient(ctx, is)
 
+	ct := newClampingTransport()
 	raw := newTestSource(streamName)
 	defer teardownQuietly(ctx, raw)
+	raw.httpClient = &http.Client{Transport: ct}
 	raw.config.StartFromLatest = true
 	raw.resubscribeInterval = time.Second
 	is.NoErr(raw.LifecycleOnCreated(ctx, nil))
@@ -116,19 +127,28 @@ func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 	defer func() { is.NoErr(raw.Teardown(ctx)) }()
 
 	const total = 40
+	type written struct{ shard, seq string }
+	var mu sync.Mutex
+	seqs := map[string]written{}
 	go func() {
 		for i := 0; i < total; i++ {
-			_, _ = client.PutRecord(ctx, &kinesis.PutRecordInput{
+			key := fmt.Sprintf("rec-%04d", i)
+			out, err := client.PutRecord(ctx, &kinesis.PutRecordInput{
 				StreamName:   aws.String(streamName),
 				PartitionKey: aws.String("pk"),
-				Data:         []byte(fmt.Sprintf("rec-%04d", i)),
+				Data:         []byte(key),
 			})
+			if err == nil {
+				mu.Lock()
+				seqs[key] = written{shard: aws.ToString(out.ShardId), seq: aws.ToString(out.SequenceNumber)}
+				mu.Unlock()
+			}
 			time.Sleep(150 * time.Millisecond)
 		}
 	}()
 
 	seen := map[string]int{}
-	readCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	for len(seen) < total {
 		rec, err := raw.Read(readCtx)
@@ -138,10 +158,22 @@ func TestSource_ResubscribeKeepsAllRecords(t *testing.T) {
 		}
 		seen[string(rec.Payload.After.Bytes())]++
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	for i := 0; i < total; i++ {
 		key := fmt.Sprintf("rec-%04d", i)
-		if seen[key] != 1 {
+		switch w, ok := seqs[key]; {
+		case seen[key] == 1:
+		case seen[key] > 1:
 			t.Errorf("record %s delivered %d times, want 1", key, seen[key])
+		case !ok:
+			t.Errorf("record %s was not written", key)
+		default:
+			if past := ct.startsPast(w.shard, w.seq); len(past) > 0 {
+				t.Errorf("record %s (%s %s) skipped: subscriptions started past it: %v", key, w.shard, w.seq, past)
+			} else {
+				t.Errorf("record %s (%s %s) not served by Kinesis within 3 minutes; no subscription started past it (not skipped)", key, w.shard, w.seq)
+			}
 		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"strings"
 	"sync"
@@ -68,17 +69,51 @@ type clampingTransport struct {
 	// starts is the starting position of every SubscribeToShard request per
 	// shard, as the source sent it.
 	starts    map[string][]string
+	startSeqs map[string][]startAt
 	dateShift time.Duration
 }
 
 func newClampingTransport() *clampingTransport {
 	return &clampingTransport{
-		base:     &http.Transport{},
-		clamp:    map[string]string{},
-		cont:     map[string]string{},
-		contSeen: map[string]int{},
-		starts:   map[string][]string{},
+		base:      &http.Transport{},
+		clamp:     map[string]string{},
+		cont:      map[string]string{},
+		contSeen:  map[string]int{},
+		starts:    map[string][]string{},
+		startSeqs: map[string][]startAt{},
 	}
+}
+
+// startAt is the starting position of one SubscribeToShard request.
+type startAt struct {
+	typ, seq string
+}
+
+// startsPast returns the subscriptions of shard that started past the record
+// seq: AT a later sequence number, or AFTER it or a later one. A source that
+// started such a subscription before it delivered seq skipped it.
+func (c *clampingTransport) startsPast(shard, seq string) []startAt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, _ := new(big.Int).SetString(seq, 10)
+	var past []startAt
+	for _, st := range c.startSeqs[shard] {
+		n, ok := new(big.Int).SetString(st.seq, 10)
+		if !ok {
+			continue
+		}
+		switch st.typ {
+		case "AT_SEQUENCE_NUMBER":
+			if n.Cmp(m) > 0 {
+				past = append(past, st)
+			}
+		case "AFTER_SEQUENCE_NUMBER":
+			if n.Cmp(m) >= 0 {
+				past = append(past, st)
+			}
+		}
+	}
+	return past
 }
 
 // CloseIdleConnections lets http.Client.CloseIdleConnections, which Teardown
@@ -194,8 +229,10 @@ func (c *clampingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	shard, _ := in["ShardId"].(string)
 	if sp, ok := in["StartingPosition"].(map[string]any); ok {
 		typ, _ := sp["Type"].(string)
+		seq, _ := sp["SequenceNumber"].(string)
 		c.mu.Lock()
 		c.starts[shard] = append(c.starts[shard], typ)
+		c.startSeqs[shard] = append(c.startSeqs[shard], startAt{typ: typ, seq: seq})
 		c.mu.Unlock()
 		if seq, ok := sp["SequenceNumber"].(string); ok {
 			c.mu.Lock()
