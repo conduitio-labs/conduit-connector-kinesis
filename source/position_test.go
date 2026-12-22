@@ -1137,3 +1137,72 @@ func TestResumeWithContinuationsProperty(t *testing.T) {
 		}
 	})
 }
+
+// TestClockResidual pins the accepted residual of the clock-skew guard: the
+// host clock and the Date header both wrong while within anchorMargin of each
+// other, so checkClockSkew passes. Each case states which direction loses
+// records and which only re-reads or stops early. Records are stamped
+// (ApproximateArrivalTimestamp) by AWS's real clock, here aws.
+func TestClockResidual(t *testing.T) {
+	const retention = 24 * time.Hour
+	aws0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	off := anchorMargin + time.Minute // each clock's error, beyond the margin
+
+	t.Run("start anchor: both clocks ahead skip records", func(t *testing.T) {
+		is := is.New(t)
+		host, date := aws0.Add(off), aws0.Add(off)
+		is.NoErr(checkClockSkew(host, date))
+		at, err := startAnchor(host, &date)
+		is.NoErr(err)
+		// The shard is read from at-anchorMargin, later than the real start:
+		// records written in between are skipped.
+		is.True(at.Add(-anchorMargin).After(aws0))
+	})
+	t.Run("start anchor: both clocks behind re-read records", func(t *testing.T) {
+		is := is.New(t)
+		host, date := aws0.Add(-off), aws0.Add(-off)
+		is.NoErr(checkClockSkew(host, date))
+		at, err := startAnchor(host, &date)
+		is.NoErr(err)
+		is.True(at.Add(-anchorMargin).Before(aws0)) // duplicates only
+	})
+
+	// A bound stamped by AWS (a parent's last record, for a child shard) that
+	// is already past the retention period by real time.
+	expired := aws0.Add(-retention).Add(-time.Minute)
+	t.Run("AWS-stamped bound: Date behind misses an expiry", func(t *testing.T) {
+		is := is.New(t)
+		date := aws0.Add(-off)
+		is.NoErr(checkClockSkew(aws0.Add(-off+time.Minute), date))
+		err := checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, expired, expiry{now: &date, retention: retention})
+		is.NoErr(err) // passes although records may have expired
+	})
+	t.Run("AWS-stamped bound: Date ahead stops early", func(t *testing.T) {
+		is := is.New(t)
+		fresh := aws0.Add(-retention).Add(time.Minute) // not expired
+		date := aws0.Add(off)
+		err := checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, fresh, expiry{now: &date, retention: retention})
+		is.Equal(errCode(err), CodePositionExpired) // fail closed, no loss
+	})
+
+	// A bound taken from a Date header (verifiedAt of a continuation number):
+	// a constant error cancels out; only a Date that was further ahead when
+	// the bound was saved than it is at the check misses an expiry.
+	t.Run("Date-stamped bound: constant error is harmless", func(t *testing.T) {
+		is := is.New(t)
+		for _, e := range []time.Duration{off, -off} {
+			saved := expired.Add(e)
+			now := aws0.Add(e)
+			_, err := continuationKept("s-0", shardPosition{Continuation: "150", VerifiedAt: &saved}, expiry{now: &now, retention: retention})
+			is.Equal(errCode(err), CodePositionExpired)
+		}
+	})
+	t.Run("Date-stamped bound: error that dropped misses an expiry", func(t *testing.T) {
+		is := is.New(t)
+		saved := expired.Add(off) // saved while the Date ran ahead
+		now := aws0               // checked after it was corrected
+		kept, err := continuationKept("s-0", shardPosition{Continuation: "150", VerifiedAt: &saved}, expiry{now: &now, retention: retention})
+		is.NoErr(err)
+		is.True(kept) // resumes after a continuation number whose records may have expired
+	})
+}

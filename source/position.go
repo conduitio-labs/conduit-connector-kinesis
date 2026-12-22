@@ -873,7 +873,12 @@ func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
 // retention check. Neither can be told from a correct clock by itself, but
 // when the two clocks disagree beyond the margin at least one is wrong, and
 // which one cannot be known: fail closed. What remains is both wrong while
-// within anchorMargin of each other.
+// within anchorMargin of each other (TestClockResidual): both more than the
+// margin ahead of AWS make the start anchor late; a Date header more than the
+// margin behind lets a check against an AWS-stamped time (a parent shard's
+// last record) pass after an expiry; a Date header whose error fell by more
+// than the margin between saving a verifiedAt and checking it does the same.
+// Every other direction only re-reads records or stops early.
 func checkClockSkew(hostNow, serverNow time.Time) error {
 	diff := hostNow.Sub(serverNow)
 	// guard: clock-skew tests=TestCheckClockSkew|TestListShardsWithTime_ClockSkew|TestResubscribeShard_SubscribeDateSkew|TestSource_ClockSkewFailsClosed
