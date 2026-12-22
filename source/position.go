@@ -182,11 +182,14 @@ type shardPosition struct {
 	// starts AFTER it, when VerifiedAt shows that no record after it can have
 	// expired (see resolvePosition). Empty when unknown. Added in 0.3.1.
 	Continuation string `json:"continuationSequenceNumber,omitempty"`
-	// VerifiedAt is a time, by AWS's clock, at or before which no record of
-	// the shard after its resume point arrived, and no record of its child
-	// shards: the arrival time of its last record, or the time the
-	// subscription that sent the continuation number started. Nil when
-	// unknown. Added in 0.3.1.
+	// VerifiedAt is a time, by the clock of Kinesis's Date response header,
+	// at or before which no record of the shard after its continuation
+	// number arrived, and no record of its child shards: the Date of the
+	// ListShards response that showed the shard open before the subscription
+	// that sent the continuation number (or that read the shard) started. It
+	// is only ever compared with the Date header of a later response, never
+	// with an arrival time AWS stamped on a record, so a steady error of that
+	// clock cancels out. Nil when unknown. Added in 0.3.1.
 	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
 }
 
@@ -361,7 +364,7 @@ func newTracker(p position) *tracker {
 // shard, which arrived at arrival (nil when unknown). Invariant: positions are
 // monotonic per shard, so a record that is not after the shard's last one is
 // refused instead of moving the position back.
-func (t *tracker) advance(shard, seq string, arrival *time.Time) error {
+func (t *tracker) advance(shard, seq string) error {
 	cur := t.pos.Shards[shard]
 	if cur.Done {
 		return &PositionError{
@@ -408,7 +411,16 @@ func (t *tracker) advance(shard, seq string, arrival *time.Time) error {
 	}
 	// A record after the continuation number replaces it: the shard resumes
 	// at this record now.
-	t.pos.Shards[shard] = shardPosition{SequenceNumber: seq, VerifiedAt: laterOf(cur.VerifiedAt, arrival)}
+	//
+	// Invariant 3: VerifiedAt is compared with the Date header of a later
+	// response (keptSince), so it holds only times from that clock (openAt).
+	// The record's arrival time is stamped by AWS's own clock; with a Date
+	// header that is steadily behind, a later continuation number would
+	// inherit it and pass the retention check after its records expired. The
+	// record keeps the shard's Date-header time, which still bounds its child
+	// shards.
+	// guard: verified-at-date-frame tests=TestListenShard_ContinuationVerifiedAtDateFrame|TestTracker
+	t.pos.Shards[shard] = shardPosition{SequenceNumber: seq, VerifiedAt: cur.VerifiedAt}
 	return nil
 }
 
@@ -478,9 +490,13 @@ type expiry struct {
 // expiryMargin is how much newer than the stream's trim horizon (now minus the
 // retention period) a verified time must be before a resume relies on it. It
 // covers the skew between AWS hosts, the Date header's one-second resolution,
-// and a trim horizon that moves while the source starts. Stopping early is
-// acceptable, a skipped record is not.
-const expiryMargin = 5 * time.Minute
+// a trim horizon that moves while the source starts, and a Date header whose
+// error changes between saving a verified time and checking it: the
+// clock-skew check holds each Date header within anchorMargin of the host
+// clock, so with a host clock whose error does not change, the Date error can
+// change by at most twice anchorMargin, which this margin covers. Stopping
+// early is acceptable, a skipped record is not.
+const expiryMargin = 2 * anchorMargin
 
 // keptSince returns the arrival time from which the stream is known to still
 // hold every record: the service's time minus the retention period, plus
@@ -706,6 +722,14 @@ func checkRetained(shardID string, start types.StartingPosition, since time.Time
 	if err != nil {
 		return err
 	}
+	// Invariant 3: positionFormatSince is a time by AWS's real clock and kept
+	// is by the Date header's; with a Date header that is behind, comparing
+	// them would pass after records expired. A position with no Date-header
+	// time of its own cannot be checked, so it fails closed.
+	// guard: no-cross-clock-floor tests=TestUpgradeFromV030Position|TestClockResidual
+	if since.Equal(positionFormatSince) {
+		return retentionError(shardID, start, since, kept, exp)
+	}
 	// guard: unread-shard-within-retention tests=TestCheckRetained|TestSource_RestartPastRetentionFailsClosed
 	if since.Before(kept) {
 		return retentionError(shardID, start, since, kept, exp)
@@ -872,13 +896,15 @@ func startAnchor(hostNow time.Time, serverNow *time.Time) (time.Time, error) {
 // ahead makes verifiedAt late and lets an expired continuation number pass the
 // retention check. Neither can be told from a correct clock by itself, but
 // when the two clocks disagree beyond the margin at least one is wrong, and
-// which one cannot be known: fail closed. What remains is both wrong while
-// within anchorMargin of each other (TestClockResidual): both more than the
-// margin ahead of AWS make the start anchor late; a Date header more than the
-// margin behind lets a check against an AWS-stamped time (a parent shard's
-// last record) pass after an expiry; a Date header whose error fell by more
-// than the margin between saving a verifiedAt and checking it does the same.
-// Every other direction only re-reads records or stops early.
+// which one cannot be known: fail closed. The retention checks compare only
+// Date-header times with Date-header times, so a steady Date error cancels
+// (see shardPosition.VerifiedAt), and expiryMargin covers a Date error that
+// changes by up to twice anchorMargin. What remains (TestClockResidual): both
+// clocks more than the margin ahead of AWS at a first start make the start
+// anchor late (Kinesis compares it with arrival times); and a Date error that
+// falls by more than expiryMargin between saving a time and checking it, which
+// needs the host clock's error to fall too, lets a retention check pass after
+// an expiry.
 func checkClockSkew(hostNow, serverNow time.Time) error {
 	diff := hostNow.Sub(serverNow)
 	// guard: clock-skew tests=TestCheckClockSkew|TestListShardsWithTime_ClockSkew|TestResubscribeShard_SubscribeDateSkew|TestSource_ClockSkewFailsClosed

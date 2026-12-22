@@ -358,7 +358,11 @@ func TestSource_ResumeDetectsClampedSequenceNumber(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		seqs = append(seqs, putRecord(ctx, is, client, streamName, fmt.Sprintf("rec-%04d", i)))
 	}
-	pos := opencdc.Position(fmt.Sprintf(`{"version":1,"shards":{"shardId-000000000000":{"sequenceNumber":%q}}}`, seqs[1]))
+	// serverHorizonAt: the pipeline "first started" at the oldest record just
+	// now, so the other shard, which has no progress, has a Date-header time
+	// to be checked against (a position without one fails closed).
+	horizon := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	pos := opencdc.Position(fmt.Sprintf(`{"version":1,"serverHorizonAt":%q,"shards":{"shardId-000000000000":{"sequenceNumber":%q}}}`, horizon, seqs[1]))
 
 	// Control: while the saved record is there, the resume reads on right after it.
 	ok := newTestSource(streamName)

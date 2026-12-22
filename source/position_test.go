@@ -353,19 +353,19 @@ func TestTracker(t *testing.T) {
 	t.Run("monotonic per shard", func(t *testing.T) {
 		is := is.New(t)
 		tr := newTracker(newPosition())
-		is.NoErr(tr.advance("s-0", "9", nil))
-		is.NoErr(tr.advance("s-0", "10", nil)) // numeric, not lexicographic
-		is.Equal(errCode(tr.advance("s-0", "10", nil)), CodePositionRegression)
-		is.Equal(errCode(tr.advance("s-0", "9", nil)), CodePositionRegression)
-		is.NoErr(tr.advance("s-1", "3", nil)) // another shard has its own sequence
+		is.NoErr(tr.advance("s-0", "9"))
+		is.NoErr(tr.advance("s-0", "10")) // numeric, not lexicographic
+		is.Equal(errCode(tr.advance("s-0", "10")), CodePositionRegression)
+		is.Equal(errCode(tr.advance("s-0", "9")), CodePositionRegression)
+		is.NoErr(tr.advance("s-1", "3")) // another shard has its own sequence
 		is.Equal(tr.pos.Shards["s-0"].SequenceNumber, "10")
 	})
 	t.Run("a drained shard takes no more records", func(t *testing.T) {
 		is := is.New(t)
 		tr := newTracker(newPosition())
-		is.NoErr(tr.advance("s-0", "9", nil))
+		is.NoErr(tr.advance("s-0", "9"))
 		tr.markDone("s-0", nil)
-		is.Equal(errCode(tr.advance("s-0", "11", nil)), CodePositionRegression)
+		is.Equal(errCode(tr.advance("s-0", "11")), CodePositionRegression)
 		is.Equal(tr.pos.Shards["s-0"], shardPosition{SequenceNumber: "9", Done: true})
 	})
 	t.Run("continuation numbers", func(t *testing.T) {
@@ -373,7 +373,7 @@ func TestTracker(t *testing.T) {
 		t1 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 		t2 := t1.Add(5 * time.Minute)
 		tr := newTracker(newPosition())
-		is.NoErr(tr.advance("s-0", "9", &t1))
+		is.NoErr(tr.advance("s-0", "9"))
 		tr.continueAt("s-0", "12", t2)
 		is.Equal(tr.pos.Shards["s-0"], shardPosition{SequenceNumber: "9", Continuation: "12", VerifiedAt: &t2})
 		// one behind what the shard has is ignored: the resume point never moves back
@@ -382,9 +382,9 @@ func TestTracker(t *testing.T) {
 		is.Equal(tr.pos.Shards["s-0"].Continuation, "12")
 		is.Equal(*tr.pos.Shards["s-0"].VerifiedAt, t2)
 		// a record at or before it breaks what it promised
-		is.Equal(errCode(tr.advance("s-0", "12", &t2)), CodePositionRegression)
+		is.Equal(errCode(tr.advance("s-0", "12")), CodePositionRegression)
 		// a record after it replaces it; the verified time never goes back
-		is.NoErr(tr.advance("s-0", "13", &t1))
+		is.NoErr(tr.advance("s-0", "13"))
 		is.Equal(tr.pos.Shards["s-0"], shardPosition{SequenceNumber: "13", VerifiedAt: &t2})
 		// a shard with no record yet
 		tr.continueAt("s-1", "4", t1)
@@ -404,9 +404,9 @@ func TestTracker(t *testing.T) {
 	t.Run("an encoded position is a copy", func(t *testing.T) {
 		is := is.New(t)
 		tr := newTracker(newPosition())
-		is.NoErr(tr.advance("s-0", "1", nil))
+		is.NoErr(tr.advance("s-0", "1"))
 		first := tr.encode()
-		is.NoErr(tr.advance("s-0", "2", nil))
+		is.NoErr(tr.advance("s-0", "2"))
 		d, err := decodePosition(first)
 		is.NoErr(err)
 		is.Equal(d.pos.Shards["s-0"].SequenceNumber, "1")
@@ -539,8 +539,11 @@ func TestRetainedSince(t *testing.T) {
 
 // Positions written by connector v0.3.0 (captured from runs against
 // localstack): shard 0 has a record, shard 1 has no entry. v0.3.0 has no AWS
-// time, so the shard without progress is checked against positionFormatSince:
-// it resumes while that is within the retention period and stops after.
+// time, so the only bound for the shard without progress is
+// positionFormatSince, a time by AWS's real clock. Comparing it with the Date
+// header would pass after records expired when the Date header is behind, so
+// the shard stops with kinesis.position_expired, within the retention period
+// too; shard 0 resumes AT its record, which is verified.
 func TestUpgradeFromV030Position(t *testing.T) {
 	for _, file := range []string{"testdata/v0.3.0-position-latest.json", "testdata/v0.3.0-position-oldest.json"} {
 		t.Run(file, func(t *testing.T) {
@@ -563,7 +566,7 @@ func TestUpgradeFromV030Position(t *testing.T) {
 
 				since := retainedSince(listing[1], st.pos, func(string) *time.Time { return nil })
 				is.Equal(since, positionFormatSince)
-				is.NoErr(checkRetained("shardId-000000000001", start, since, expiry{now: &within, retention: 24 * time.Hour}))
+				is.Equal(errCode(checkRetained("shardId-000000000001", start, since, expiry{now: &within, retention: 24 * time.Hour})), CodePositionExpired)
 				past := positionFormatSince.Add(25 * time.Hour)
 				is.Equal(errCode(checkRetained("shardId-000000000001", start, since, expiry{now: &past, retention: 24 * time.Hour})), CodePositionExpired)
 			}
@@ -807,7 +810,7 @@ func TestResumeProperty(t *testing.T) {
 		tr := newTracker(newPosition())
 		positions := make([]opencdc.Position, len(order))
 		for i, r := range order {
-			if err := tr.advance(r.shard, r.seq, nil); err != nil {
+			if err := tr.advance(r.shard, r.seq); err != nil {
 				t.Fatalf("advance: %v", err)
 			}
 			positions[i] = tr.encode()
@@ -969,7 +972,7 @@ func TestPosition_V022CannotParseV1Position(t *testing.T) {
 	is.True(got.SequenceNumber != "")
 
 	tr := newTracker(newPosition())
-	is.NoErr(tr.advance("s-0", "5", nil))
+	is.NoErr(tr.advance("s-0", "5"))
 	enc := tr.encode()
 	_, err = v022ParsePosition(enc)
 	is.True(err != nil)
@@ -1045,8 +1048,7 @@ func TestResumeWithContinuationsProperty(t *testing.T) {
 				tr.continueAt(op.shard, op.seq, verified)
 				continue
 			}
-			arrival := verified.Add(-time.Minute)
-			if err := tr.advance(op.shard, op.seq, &arrival); err != nil {
+			if err := tr.advance(op.shard, op.seq); err != nil {
 				t.Fatalf("advance: %v", err)
 			}
 			positions = append(positions, saved{at: i, pos: tr.encode()})
@@ -1066,7 +1068,7 @@ func TestResumeWithContinuationsProperty(t *testing.T) {
 				continue
 			}
 			check := newTracker(d.pos)
-			if err := check.advance(id, sp.Continuation, nil); errCode(err) != CodePositionRegression {
+			if err := check.advance(id, sp.Continuation); errCode(err) != CodePositionRegression {
 				t.Fatalf("shard %s accepted record %s at its continuation number: %v", id, sp.Continuation, err)
 			}
 		}
@@ -1138,15 +1140,16 @@ func TestResumeWithContinuationsProperty(t *testing.T) {
 	})
 }
 
-// TestClockResidual pins the accepted residual of the clock-skew guard: the
-// host clock and the Date header both wrong while within anchorMargin of each
-// other, so checkClockSkew passes. Each case states which direction loses
-// records and which only re-reads or stops early. Records are stamped
-// (ApproximateArrivalTimestamp) by AWS's real clock, here aws.
+// TestClockResidual pins what the clock checks leave. checkClockSkew holds
+// the host clock and every Date header within anchorMargin of each other; the
+// retention checks compare only Date-header times with Date-header times
+// (verifiedAt, the start time, the parents' bound) and fail closed where a
+// position has no such time (positionFormatSince). Records are stamped
+// (ApproximateArrivalTimestamp) by AWS's real clock, here aws0.
 func TestClockResidual(t *testing.T) {
 	const retention = 24 * time.Hour
 	aws0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
-	off := anchorMargin + time.Minute // each clock's error, beyond the margin
+	off := anchorMargin + time.Minute
 
 	t.Run("start anchor: both clocks ahead skip records", func(t *testing.T) {
 		is := is.New(t)
@@ -1154,55 +1157,55 @@ func TestClockResidual(t *testing.T) {
 		is.NoErr(checkClockSkew(host, date))
 		at, err := startAnchor(host, &date)
 		is.NoErr(err)
-		// The shard is read from at-anchorMargin, later than the real start:
-		// records written in between are skipped.
+		// AT_TIMESTAMP is compared by Kinesis with arrival times: the shard is
+		// read from later than the real start, and records in between are
+		// skipped. The one comparison across clocks left; Kinesis makes it.
 		is.True(at.Add(-anchorMargin).After(aws0))
 	})
-	t.Run("start anchor: both clocks behind re-read records", func(t *testing.T) {
+	t.Run("start anchor: either clock behind re-reads records", func(t *testing.T) {
 		is := is.New(t)
-		host, date := aws0.Add(-off), aws0.Add(-off)
-		is.NoErr(checkClockSkew(host, date))
-		at, err := startAnchor(host, &date)
-		is.NoErr(err)
-		is.True(at.Add(-anchorMargin).Before(aws0)) // duplicates only
-	})
-
-	// A bound stamped by AWS (a parent's last record, for a child shard) that
-	// is already past the retention period by real time.
-	expired := aws0.Add(-retention).Add(-time.Minute)
-	t.Run("AWS-stamped bound: Date behind misses an expiry", func(t *testing.T) {
-		is := is.New(t)
-		date := aws0.Add(-off)
-		is.NoErr(checkClockSkew(aws0.Add(-off+time.Minute), date))
-		err := checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, expired, expiry{now: &date, retention: retention})
-		is.NoErr(err) // passes although records may have expired
-	})
-	t.Run("AWS-stamped bound: Date ahead stops early", func(t *testing.T) {
-		is := is.New(t)
-		fresh := aws0.Add(-retention).Add(time.Minute) // not expired
-		date := aws0.Add(off)
-		err := checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, fresh, expiry{now: &date, retention: retention})
-		is.Equal(errCode(err), CodePositionExpired) // fail closed, no loss
-	})
-
-	// A bound taken from a Date header (verifiedAt of a continuation number):
-	// a constant error cancels out; only a Date that was further ahead when
-	// the bound was saved than it is at the check misses an expiry.
-	t.Run("Date-stamped bound: constant error is harmless", func(t *testing.T) {
-		is := is.New(t)
-		for _, e := range []time.Duration{off, -off} {
-			saved := expired.Add(e)
-			now := aws0.Add(e)
-			_, err := continuationKept("s-0", shardPosition{Continuation: "150", VerifiedAt: &saved}, expiry{now: &now, retention: retention})
-			is.Equal(errCode(err), CodePositionExpired)
+		for _, c := range [][2]time.Duration{{-off, -off}, {-off, 0}, {0, -off + time.Minute}} {
+			host, date := aws0.Add(c[0]), aws0.Add(c[1])
+			at, err := startAnchor(host, &date)
+			is.NoErr(err)
+			is.True(!at.Add(-anchorMargin).After(aws0)) // duplicates only
 		}
 	})
-	t.Run("Date-stamped bound: error that dropped misses an expiry", func(t *testing.T) {
+
+	// A Date-header time saved earlier (verifiedAt, start time, parent bound)
+	// for records that arrived 1 minute after the retention edge by AWS's
+	// clock... checked now: Date error e1 when saved, e2 now.
+	expired := aws0.Add(-retention).Add(-time.Minute)
+	check := func(e1, e2 time.Duration) error {
+		saved := expired.Add(e1)
+		now := aws0.Add(e2)
+		_, err := continuationKept("s-0", shardPosition{Continuation: "150", VerifiedAt: &saved}, expiry{now: &now, retention: retention})
+		return err
+	}
+	t.Run("Date-header bound: a steady error in either direction cancels", func(t *testing.T) {
 		is := is.New(t)
-		saved := expired.Add(off) // saved while the Date ran ahead
-		now := aws0               // checked after it was corrected
-		kept, err := continuationKept("s-0", shardPosition{Continuation: "150", VerifiedAt: &saved}, expiry{now: &now, retention: retention})
-		is.NoErr(err)
-		is.True(kept) // resumes after a continuation number whose records may have expired
+		for _, e := range []time.Duration{off, -off, 3 * time.Hour, -3 * time.Hour} {
+			is.Equal(errCode(check(e, e)), CodePositionExpired)
+		}
+	})
+	t.Run("Date-header bound: an error that falls by up to twice the margin is covered", func(t *testing.T) {
+		is := is.New(t)
+		// With a correct host clock the skew check allows +anchorMargin when
+		// saved and -anchorMargin now.
+		is.Equal(errCode(check(anchorMargin, -anchorMargin)), CodePositionExpired)
+	})
+	t.Run("Date-header bound: an error that falls by more than expiryMargin misses an expiry", func(t *testing.T) {
+		is := is.New(t)
+		// Needs the host clock's error to fall too (by more than 1 minute
+		// here), for instance a host clock stepped back between the two.
+		is.NoErr(check(anchorMargin+2*time.Minute, -anchorMargin))
+	})
+	t.Run("position with no Date-header time fails closed", func(t *testing.T) {
+		is := is.New(t)
+		for _, e := range []time.Duration{-off, 0, off} {
+			now := positionFormatSince.Add(time.Hour).Add(e)
+			err := checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, positionFormatSince, expiry{now: &now, retention: retention})
+			is.Equal(errCode(err), CodePositionExpired)
+		}
 	})
 }

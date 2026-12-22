@@ -432,16 +432,17 @@ func TestListenShard_StalledRenewalFromContinuation(t *testing.T) {
 }
 
 // The final event of a closed shard (ChildShards, MillisBehindLatest 0) of a
-// subscription that started after the split must not move the shard's
-// verified time, which its child shards are checked with, to the
-// subscription's start: the children's records arrived before that.
+// subscription that started after the split (the shard was listed closed,
+// openAt nil) must not move the shard's verified time, which its child shards
+// are checked with, to the subscription's start: the children's records
+// arrived before that.
 func TestListenShard_FinalEventKeepsParentTime(t *testing.T) {
 	is := is.New(t)
-	lastArrival := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	savedAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	subAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	saved := newPosition()
-	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &lastArrival}
-	s, feed := startListenerSub(t, saved, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt)
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &savedAt}
+	s, feed := startListenerOpen(t, saved, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt, nil)
 	s.client = fakeKinesis(t, nil)
 
 	final := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
@@ -450,21 +451,21 @@ func TestListenShard_FinalEventKeepsParentTime(t *testing.T) {
 	feed.ch <- final
 	drainBuffer(t, s)
 	is.True(s.trk.pos.Shards["s-0"].Done)
-	is.Equal(*s.parentVerifiedAt("s-0"), lastArrival)
+	is.Equal(*s.parentVerifiedAt("s-0"), savedAt)
 }
 
 // Kinesis sends caught-up events (MillisBehindLatest 0) on a shard that was
 // already closed, until its final event; seen on AWS, us-west-1, 2026-12-21
 // (see the PR). For a subscription that started after the shard was listed
 // closed (openAt nil) they say nothing about the children's records: the
-// shard's verified time stays at its last record, and no continuation number
+// shard's verified time stays at its saved time, and no continuation number
 // is saved.
 func TestListenShard_ClosedShardCaughtUpKeepsTime(t *testing.T) {
 	is := is.New(t)
-	lastArrival := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	savedAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	subAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	saved := newPosition()
-	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &lastArrival}
+	saved.Shards["s-0"] = shardPosition{SequenceNumber: "100", VerifiedAt: &savedAt}
 	s, feed := startListenerOpen(t, saved, types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &subAt, nil)
 	s.client = fakeKinesis(t, nil)
 
@@ -474,7 +475,7 @@ func TestListenShard_ClosedShardCaughtUpKeepsTime(t *testing.T) {
 
 	feed.ch <- childShardsEvent()
 	drainBuffer(t, s)
-	is.Equal(*s.parentVerifiedAt("s-0"), lastArrival)
+	is.Equal(*s.parentVerifiedAt("s-0"), savedAt)
 }
 
 // The host clock and the Date header are both used: the start anchor is the
@@ -666,4 +667,82 @@ func TestResubscribeShard_SubscribeDateSkew(t *testing.T) {
 			}
 		})
 	}
+}
+
+// recordAt is an event with one record that AWS stamped with arrival.
+func recordAt(seq string, arrival time.Time) types.SubscribeToShardEventStream {
+	ev := &types.SubscribeToShardEventStreamMemberSubscribeToShardEvent{}
+	ev.Value.Records = []types.Record{{
+		SequenceNumber:              aws.String(seq),
+		PartitionKey:                aws.String("k"),
+		Data:                        []byte("d-" + seq),
+		ApproximateArrivalTimestamp: aws.Time(arrival),
+	}}
+	ev.Value.MillisBehindLatest = aws.Int64(0)
+	return ev
+}
+
+// The reviewer's probe on #659 at db7453b. AWS's real clock is aws; the Date
+// header runs a steady 6 minutes behind it. The shard was listed open
+// (openAt, by the Date header) before the subscription, then a record arrived
+// (arrival, by AWS's clock, later than the listing) and a caught-up event sent
+// continuation number 150. Later, 1 minute after the record expired by AWS's
+// clock, the continuation number is checked against the Date header.
+//
+// At db7453b the saved verifiedAt was the later of the arrival time and
+// openAt: the arrival time, from the other clock. The 6-minute error then did
+// not cancel, the check passed, and the restart resumed AFTER 150 although
+// records after it may have expired. verifiedAt now holds only the Date
+// header's time, the error cancels, and the shard falls back AT its record,
+// which the subscription verifies.
+func TestListenShard_ContinuationVerifiedAtDateFrame(t *testing.T) {
+	is := is.New(t)
+	const retention = 24 * time.Hour
+	const dateErr = -6 * time.Minute
+	aws0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	arrival := aws0.Add(-retention).Add(-time.Minute) // expired by now
+	openAt := arrival.Add(-time.Minute).Add(dateErr)  // listing, by the Date header
+	s, feed := startListenerOpen(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &openAt, &openAt)
+
+	feed.ch <- recordAt("100", arrival)
+	_, err := readWithin(t, s)
+	is.NoErr(err)
+	feed.ch <- emptyEvent("150", 0)
+	drainBuffer(t, s)
+	sp := s.trk.pos.Shards["s-0"]
+	is.Equal(sp.Continuation, "150")
+	is.Equal(*sp.VerifiedAt, openAt) // the Date header's time, not the arrival time
+
+	now := aws0.Add(dateErr)
+	kept, err := continuationKept("s-0", sp, expiry{now: &now, retention: retention})
+	is.NoErr(err)
+	is.True(!kept) // resume AT record 100, verified, instead of AFTER 150
+}
+
+// A drained shard passes its children the time it was listed open (openAt, by
+// the Date header), never the arrival time of its last record (by AWS's
+// clock). With a Date header 6 minutes behind, the arrival time would let a
+// child shard whose records expired pass checkRetained.
+func TestListenShard_ParentBoundDateFrame(t *testing.T) {
+	is := is.New(t)
+	const retention = 24 * time.Hour
+	const dateErr = -6 * time.Minute
+	aws0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	arrival := aws0.Add(-retention).Add(-time.Minute)
+	openAt := arrival.Add(-time.Minute).Add(dateErr)
+	s, feed := startListenerOpen(t, newPosition(), types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, &openAt, &openAt)
+	s.client = fakeKinesis(t, nil)
+
+	feed.ch <- recordAt("100", arrival)
+	_, err := readWithin(t, s)
+	is.NoErr(err)
+	feed.ch <- childShardsEvent()
+	drainBuffer(t, s)
+	is.Equal(*s.parentVerifiedAt("s-0"), openAt)
+
+	child := types.Shard{ShardId: aws.String("s-1"), ParentShardId: aws.String("s-0")}
+	since := retainedSince(child, s.trk.pos, s.parentVerifiedAt)
+	now := aws0.Add(dateErr)
+	err = checkRetained("s-1", types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, since, expiry{now: &now, retention: retention})
+	is.Equal(errCode(err), CodePositionExpired)
 }

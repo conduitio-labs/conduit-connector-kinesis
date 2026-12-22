@@ -318,7 +318,7 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 				s.trk.continueAt(item.shardID, item.cont, *item.at)
 				continue
 			}
-			if err := s.trk.advance(item.shardID, item.seq, item.at); err != nil {
+			if err := s.trk.advance(item.shardID, item.seq); err != nil {
 				return opencdc.Record{}, err
 			}
 			rec := item.rec
@@ -441,7 +441,7 @@ func toItems(kinRecords []types.Record, streamName, shardID string) []bufferItem
 		)
 		sdkRec.Metadata.SetCollection(streamName)
 
-		items = append(items, bufferItem{rec: sdkRec, shardID: shardID, seq: *rec.SequenceNumber, at: rec.ApproximateArrivalTimestamp})
+		items = append(items, bufferItem{rec: sdkRec, shardID: shardID, seq: *rec.SequenceNumber})
 	}
 
 	return items
@@ -647,6 +647,18 @@ func (s *Source) newShardListener(
 	}, nil
 }
 
+// parentBound is the verified time a drained shard passes to its child
+// shards: no record of a child arrived before it. The shard was listed open at
+// openAt, before the current subscription started, and its children's records
+// arrive after it closed, so openAt bounds them. It is the Date of a ListShards
+// response, the clock the children are checked with (checkRetained); the
+// arrival times of the shard's records are stamped by AWS's own clock and are
+// never used (see shardPosition.VerifiedAt).
+func (l *shardListener) parentBound() *time.Time {
+	// guard: parent-bound-date-frame tests=TestListenShard_ParentBoundDateFrame
+	return laterOf(copyTime(l.verifiedAt), l.openAt)
+}
+
 // stopped reports whether the source is shutting down. Teardown cancels the
 // Open ctx, which also ends the event stream, so errors seen while stopping
 // are not failures.
@@ -737,7 +749,7 @@ func (l *shardListener) streamEnded() (bool, error) {
 		}
 		return true, fmt.Errorf("error resubscribing to shard %s: %w", l.shardID, err)
 	}
-	finished, err := l.s.onStreamEnded(l.ctx, l.shardID, l.stream, l.resume, l.pending, l.subRecords, l.verifiedAt, l.stopped)
+	finished, err := l.s.onStreamEnded(l.ctx, l.shardID, l.stream, l.resume, l.pending, l.subRecords, l.parentBound(), l.stopped)
 	if err != nil || finished {
 		return true, err
 	}
@@ -754,9 +766,6 @@ func (l *shardListener) handle(event types.SubscribeToShardEventStream) (bool, e
 
 	eventValue := subsEvent.Value
 	records := eventValue.Records
-	for _, r := range records {
-		l.verifiedAt = laterOf(l.verifiedAt, r.ApproximateArrivalTimestamp)
-	}
 
 	if l.pending != "" && len(records) > 0 {
 		var err error
@@ -822,7 +831,7 @@ func (l *shardListener) handle(event types.SubscribeToShardEventStream) (bool, e
 		if l.pending != "" {
 			return true, resumeGapError(l.shardID, l.pending, "")
 		}
-		return true, l.s.finishShard(l.ctx, l.shardID, l.stream, l.verifiedAt)
+		return true, l.s.finishShard(l.ctx, l.shardID, l.stream, l.parentBound())
 	}
 	return false, nil
 }
